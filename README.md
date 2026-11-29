@@ -13,7 +13,7 @@
 ```
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform: Linux / Termux / macOS](https://img.shields.io/badge/Platform-Linux%20%7C%20Termux%20%7C%20macOS-green.svg)]()
+[![Platform: Linux / Termux / macOS / Windows](https://img.shields.io/badge/Platform-Linux%20%7C%20Termux%20%7C%20macOS%20%7C%20Windows-green.svg)]()
 [![Language: Go](https://img.shields.io/badge/Language-Go%201.24%2B-00ADD8.svg)]()
 [![Engines: aria2 + rqbit](https://img.shields.io/badge/Engines-aria2%20%2B%20rqbit-red.svg)]()
 
@@ -54,10 +54,14 @@
 
 ## 🚀 Quick Install (1-Line)
 
-Run this in your **Termux**, **Linux**, or **macOS** terminal:
-
+**Termux / Linux / macOS:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/novachrono09/torq/main/install.sh | bash
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/novachrono09/torq/main/install.ps1 | iex
 ```
 
 ### Manual Installation (From Source)
@@ -65,7 +69,7 @@ curl -fsSL https://raw.githubusercontent.com/novachrono09/torq/main/install.sh |
 ```bash
 git clone https://github.com/novachrono09/torq.git
 cd torq
-go build -ldflags="-s -w" -o torq main.go
+go build -ldflags="-s -w" -o torq .
 chmod +x torq
 
 mv torq $PREFIX/bin/         # On Termux

@@ -29,7 +29,6 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
@@ -54,7 +53,7 @@ func init() {
 }
 
 const (
-	Version           = "2.0.1"
+	Version           = "2.1.0"
 	RPCPort           = 6800
 	RPCSecret         = "torq_secret_session"
 	StreamPort        = 3030
@@ -346,21 +345,20 @@ func getItemsPerPage(height int, showFilter bool) int {
 	return max(3, (usableLines-1)/2)
 }
 
-func checkDiskSpace(destDir string, requiredBytes int64) (bool, int64) {
-	var stat unix.Statfs_t
-	if err := unix.Statfs(destDir, &stat); err != nil {
-		return true, 0
-	}
-	free := int64(stat.Bavail) * int64(stat.Bsize)
-	if requiredBytes > 0 && free < requiredBytes {
-		return false, free
-	}
-	return true, free
-}
-
 func copyToClipboard(text string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
 	defer cancel()
+
+	if runtime.GOOS == "windows" {
+		if _, err := exec.LookPath("clip"); err == nil {
+			cmd := exec.CommandContext(ctx, "clip")
+			cmd.Stdin = strings.NewReader(text)
+			if cmd.Run() == nil {
+				return true
+			}
+		}
+		return false
+	}
 
 	if _, err := exec.LookPath("termux-clipboard-set"); err == nil {
 		cmd := exec.CommandContext(ctx, "termux-clipboard-set")
@@ -409,6 +407,10 @@ func sendNotification(title, message string) {
 }
 
 func openPath(target string) {
+	if runtime.GOOS == "windows" {
+		_ = exec.Command("cmd", "/c", "start", "", target).Start()
+		return
+	}
 	if _, err := exec.LookPath("termux-open"); err == nil {
 		_ = exec.Command("termux-open", target).Start()
 		return
@@ -424,6 +426,18 @@ func openPath(target string) {
 }
 
 func openVideoPlayer(streamURL string) {
+	if runtime.GOOS == "windows" {
+		if _, err := exec.LookPath("mpv"); err == nil {
+			_ = exec.Command("mpv", streamURL).Start()
+			return
+		}
+		if _, err := exec.LookPath("vlc"); err == nil {
+			_ = exec.Command("vlc", streamURL).Start()
+			return
+		}
+		_ = exec.Command("cmd", "/c", "start", "", streamURL).Start()
+		return
+	}
 	if _, err := exec.LookPath("am"); err == nil {
 		_ = exec.Command("am", "start", "-a", "android.intent.action.VIEW", "-d", streamURL, "-t", "video/*").Start()
 		return
@@ -447,7 +461,7 @@ func getDownloadsDir() string {
 	}
 	for _, p := range candidates {
 		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
-			if unix.Access(p, unix.W_OK) == nil {
+			if isDirWritable(p) {
 				return p
 			}
 		}
@@ -2995,11 +3009,16 @@ func selfUpdate() {
 	if goos == "android" {
 		goos = "linux"
 	}
+	ext := ""
+	if goos == "windows" {
+		ext = ".exe"
+	}
 
-	downloadURL := fmt.Sprintf("https://github.com/novachrono09/torq/releases/latest/download/torq-%s-%s", goos, arch)
+	assetName := fmt.Sprintf("torq-%s-%s%s", goos, arch, ext)
+	downloadURL := fmt.Sprintf("https://github.com/novachrono09/torq/releases/latest/download/%s", assetName)
 	newCode, err := fetchBinary(downloadURL)
 	if err != nil {
-		downloadURL = fmt.Sprintf("https://github.com/novachrono09/torq/releases/download/v%s/torq-%s-%s", Version, goos, arch)
+		downloadURL = fmt.Sprintf("https://github.com/novachrono09/torq/releases/download/v%s/%s", Version, assetName)
 		newCode, err = fetchBinary(downloadURL)
 	}
 	if err != nil || len(newCode) == 0 {
@@ -3011,6 +3030,11 @@ func selfUpdate() {
 	if err := os.WriteFile(tmpFile, newCode, 0755); err != nil {
 		fmt.Printf("%sUpdate failed writing temp file: %v%s\n", Red, err, Reset)
 		return
+	}
+	if runtime.GOOS == "windows" {
+		oldFile := targetPath + ".old"
+		_ = os.Remove(oldFile)
+		_ = os.Rename(targetPath, oldFile)
 	}
 	if err := os.Rename(tmpFile, targetPath); err != nil {
 		fmt.Printf("%sUpdate failed replacing binary: %v%s\n", Red, err, Reset)

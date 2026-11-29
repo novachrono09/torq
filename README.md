@@ -1,7 +1,7 @@
 # ⚡ torq
 
-> High-performance, keyboard-driven multi-tracker media engine & downloader for your terminal.
-> **Written in Go — 100% Standalone Native Binary. Zero Python required.**
+> High-performance, keyboard-driven multi-tracker media engine, downloader & zero-disk streamer for your terminal.
+> **Written in Go — Standalone Native Binary with a Bubble Tea TUI. Zero Python required.**
 
 ```
   _______ ____  _____   ____ 
@@ -14,40 +14,41 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Linux / Termux / macOS](https://img.shields.io/badge/Platform-Linux%20%7C%20Termux%20%7C%20macOS-green.svg)]()
-[![Language: Go](https://img.shields.io/badge/Language-Go%201.23%2B-00ADD8.svg)]()
-[![Engine: aria2](https://img.shields.io/badge/Engine-aria2-red.svg)]()
+[![Language: Go](https://img.shields.io/badge/Language-Go%201.24%2B-00ADD8.svg)]()
+[![Engines: aria2 + rqbit](https://img.shields.io/badge/Engines-aria2%20%2B%20rqbit-red.svg)]()
 
 ---
 
 ## ⚡ Why torq?
 
-| Feature | Old Scripts / Python CLIs | ⚡ `torq` (Go) |
+| Feature | Python / Node CLIs | ⚡ `torq` (Go) |
 | :--- | :--- | :--- |
-| **Dependencies** | Requires ~220MB Python runtime | **ZERO (0 MB) — Pure Native Executable** |
-| **Startup Time** | ~120 ms | **~2 ms (Instant)** |
-| **Scraping Concurrency** | Sequential / Thread GIL | **Parallel Goroutines (Scrapes 5+ trackers simultaneously)** |
-| **Installation** | Virtualenv / pip errors (PEP 668) | **1 single file dropped directly to `$PREFIX/bin`** |
+| **Runtime** | Python / Node runtime + pip/npm | **Single Native Go Binary** |
+| **Startup Time** | ~120 ms+ | **~2 ms (Instant)** |
+| **Scraping Concurrency** | Sequential / GIL-limited | **Parallel Goroutines (TPB, Nyaa, YTS, AnimeTosho)** |
+| **Streaming** | Often downloads full archive | **Zero-disk single-file HTTP gateway via `rqbit`** |
+| **Termux / Android** | Manual workarounds | **First-class support (`am start`, Termux paths, ARM64/ARMv7)** |
 
 ---
 
-## ✨ Features
+## ✨ What's New in v2.0.0
 
-- 🚀 **Zero Python / Zero Pip** – Standalone compiled executable. No virtualenvs, no wheel compilation, no Python dependencies.
-- 🎯 **Interactive Terminal UI** – Smooth arrow-key navigation (`↑`/`↓`), real-time search filtering (`/`), and quality tier toggling (`TAB`).
-- 💎 **Intelligent Quality Classification**:
-  - 🟣 **4K / 2160p / UHD / Remux**
-  - 🔵 **1080p FHD**
-  - 🟢 **720p HD**
-  - ⚪ **480p / Standard Media**
-- ⚡ **Multi-Tracker Speed Injection** – Automatically injects Tier-1 public UDP trackers into every magnet link for maximum peer discovery and saturation.
-- 📊 **Visual Progress Dashboard** – Graphic block progress bar (`[████████░░░░]`), real-time download speed, ETA, seeds/peers, and file size.
-- 🎮 **In-Flight Controls**:
-  - `p` or `Space` – Pause / Resume download
-  - `b` – Send download to background (non-blocking daemon)
-  - `c` – Cancel download cleanly
-- 💾 **Pre-Flight Disk Space Check** – Verifies available storage on your device before downloading begins.
-- 📂 **Queue & File Manager** – `torq queue` lists downloaded media and lets you launch files directly in your preferred player (VLC, MPV, etc.).
-- 🔄 **One-Command Auto-Updater** – `torq -u` updates the binary directly from GitHub Releases.
+- 🎨 **4-Tab Bubble Tea TUI** — Full-screen interactive interface with `Search`, `Downloads`, `Stream`, and `Settings` tabs (`Tab` / `Shift+Tab` or `1`–`4`).
+- 🎬 **Zero-Disk Video Streaming (`rqbit`)** — Stream any torrent or magnet link directly to your media player (MPV, VLC, or Rex Player on Android/Termux) via a clean local HTTP gateway, with multi-file episode selection and automatic cache cleanup.
+- 🏷️ **Codec & Quality Classification** — Automatically detects `AV1`, `HEVC (x265)`, `AVC (x264)` alongside `4K / UHD / Remux`, `1080p FHD`, `720p HD`, and `480p / SD`.
+- 🚦 **Live & Persistent Bandwidth Throttling (`torq limit`)** — Cap download/upload speeds on the fly or persist limits across sessions.
+- ⚡ **Multi-Tracker Speed Injection** — Automatically injects Tier-1 public UDP trackers into magnet links for faster peer discovery.
+- 📦 **Background `aria2` Queue Manager** — Pause, resume, cancel, and monitor downloads in real time (`torq queue`, `torq pause`, `torq resume`, `torq cancel`).
+- 🔄 **One-Command Self-Updater** — `torq -u` updates the binary directly from GitHub Releases.
+
+---
+
+## 📋 Requirements
+
+`torq` itself is a standalone Go binary, and uses lightweight external engines for its heavy lifting:
+- **`aria2c`** — Required for downloading (`install.sh` installs it automatically on Termux, Debian/Ubuntu, Arch, Fedora, and macOS).
+- **`rqbit`** — Required for zero-disk streaming (`torq stream` / `p` in TUI).
+- **Video Player** — `mpv`, `vlc`, or an Android video player (e.g. Rex Player / VLC / MX Player on Termux).
 
 ---
 
@@ -62,16 +63,12 @@ curl -fsSL https://raw.githubusercontent.com/novachrono09/torq/main/install.sh |
 ### Manual Installation (From Source)
 
 ```bash
-# Clone the repository
 git clone https://github.com/novachrono09/torq.git
 cd torq
-
-# Build native binary
 go build -ldflags="-s -w" -o torq main.go
 chmod +x torq
 
-# Move to your bin directory
-mv torq $PREFIX/bin/   # On Termux
+mv torq $PREFIX/bin/         # On Termux
 # or: sudo mv torq /usr/local/bin/   # On Linux / macOS
 ```
 
@@ -79,67 +76,93 @@ mv torq $PREFIX/bin/   # On Termux
 
 ## 🎮 Usage
 
-### 1. Interactive Search & Download
+### 1. Interactive Bubble Tea TUI
 ```bash
 torq "Interstellar"
 ```
-Use `↑` / `↓` to navigate, `Enter` to download, `TAB` to switch quality tiers, or `/` to filter.
+Or launch `torq` with no arguments to open the interactive search bar.
 
-### 2. View Completed Files & Downloads
+### 2. Zero-Disk Streaming
 ```bash
-torq queue
+# Stream top search result immediately
+torq stream "Big Buck Bunny"
+torq -p "Interstellar"
+
+# Stream a direct magnet link
+torq stream "magnet:?xt=urn:btih:..."
 ```
 
-### 3. Quick Quality Filters
+### 3. Download Queue & Bandwidth Limits
 ```bash
-# Filter only 4K / Remux releases
-torq -q highest "Oppenheimer"
+# Open the Downloads tab directly
+torq queue
 
-# Filter 1080p FHD releases
-torq -q high "Cyberpunk Edgerunners"
+# Set download speed limit (live + persistent)
+torq limit 2M        # Cap download at 2 MiB/s
+torq limit 500K 100K # Cap download at 500 KiB/s, upload at 100 KiB/s
+torq limit 0         # Unlimited
+
+# Manage background downloads
+torq pause all
+torq resume all
+torq cancel all
 ```
 
 ### 4. Non-Interactive / Scripting
 ```bash
-# List search results formatted by quality
-torq -l "Doraemon"
-
-# Grab the top magnet link directly (pure output, pipeline friendly)
-torq -m "Ubuntu 24.04"
-
-# Directly start downloading the top result
-torq -d "Debian"
-```
-
-### 5. Self Update
-```bash
-torq -u
+torq -l "Doraemon"               # List formatted results and exit
+torq -m "Ubuntu 24.04"           # Print top magnet link (pipeline friendly)
+torq -d "Debian"                 # Queue top result immediately in aria2c
+torq -q highest "Oppenheimer"    # Filter 4K / UHD / Remux releases
+torq -s nyaa "Frieren"           # Query a specific source (all, tpb, yts, nyaa, tosho)
+torq -u                          # Self-update from GitHub Releases
 ```
 
 ---
 
 ## ⌨️ Keyboard Controls
 
-### Search & TUI View
+### Global
 | Key | Action |
 | :--- | :--- |
-| `↑` / `k` | Move cursor up |
-| `↓` / `j` | Move cursor down |
-| `TAB` / `t` | Switch quality tier filter (ALL → 4K → 1080p → 720p → 480p) |
-| `s` | Switch tracker source (All → TPB → Nyaa) |
-| `/` | Instant text filter on results |
-| `Enter` / `d` | Select and start download |
-| `m` | Copy magnet link to clipboard |
-| `Q` | Open Queue Manager |
-| `q` / `Ctrl+C` | Exit |
+| `Tab` / `Shift+Tab` | Cycle through tabs (`Search` → `Downloads` → `Stream` → `Settings`) |
+| `1` / `2` / `3` / `4` | Jump directly to a tab |
+| `q` / `Ctrl+C` | Exit `torq` |
 
-### Download Dashboard View
+### Search Tab
 | Key | Action |
 | :--- | :--- |
-| `p` / `Space` | **Pause** / **Resume** current download |
-| `b` | Send download to **background** |
-| `c` | **Cancel** download |
-| `o` | **Open** finished file in media player |
+| `↑` / `k`, `↓` / `j` | Move cursor up / down |
+| `PgUp` / `PgDn` / `←` / `→` | Page up / down |
+| `/` | Filter current results by text |
+| `i` | Focus search input for a new query |
+| `t` | Cycle quality tier (`All` → `4K` → `1080p` → `720p` → `480p`) |
+| `s` | Cycle tracker source (`All` → `TPB` → `Nyaa` → `YTS` → `AnimeTosho`) |
+| `Enter` / `d` | Download selected torrent via `aria2` |
+| `p` | Stream selected torrent via `rqbit` |
+| `c` / `m` | Copy magnet link to clipboard |
+
+### Downloads Tab
+| Key | Action |
+| :--- | :--- |
+| `↑` / `k`, `↓` / `j` | Select download task |
+| `p` / `Space` | **Pause** / **Resume** selected download |
+| `x` / `c` | **Cancel** selected download |
+| `o` | **Open** downloads directory |
+
+### Stream Tab
+| Key | Action |
+| :--- | :--- |
+| `↑` / `k`, `↓` / `j`, `Enter` | Select episode/file (for multi-file torrents) |
+| `p` / `Space` | **Pause** / **Resume** stream |
+| `o` | Re-launch video player |
+| `c` | Copy local HTTP stream URL |
+| `x` | Stop stream and purge temporary cache |
+
+### Settings Tab
+| Key | Action |
+| :--- | :--- |
+| `l` | Toggle 2 MiB/s download speed cap |
 
 ---
 

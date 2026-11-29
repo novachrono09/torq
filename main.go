@@ -54,7 +54,7 @@ func init() {
 }
 
 const (
-	Version           = "2.0.0"
+	Version           = "2.0.1"
 	RPCPort           = 6800
 	RPCSecret         = "torq_secret_session"
 	StreamPort        = 3030

@@ -25,6 +25,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
@@ -50,14 +54,14 @@ func init() {
 }
 
 const (
-	Version           = "1.3.0"
+	Version           = "2.0.0"
 	RPCPort           = 6800
 	RPCSecret         = "torq_secret_session"
 	StreamPort        = 3030
 	StreamGatewayPort = 8888
 )
 
-// ANSI Styling
+// ANSI Styling for fallback terminal output
 const (
 	Bold      = "\033[1m"
 	Green     = "\033[32m"
@@ -124,7 +128,50 @@ type TorrentItem struct {
 	Category string `json:"category"`
 	Tier     string `json:"tier"`
 	Magnet   string `json:"magnet"`
+	Codec    string `json:"codec,omitempty"`
 }
+
+var videoExts = map[string]bool{
+	".mp4":  true,
+	".mkv":  true,
+	".avi":  true,
+	".mov":  true,
+	".wmv":  true,
+	".webm": true,
+	".flv":  true,
+	".m4v":  true,
+	".ts":   true,
+	".m2ts": true,
+}
+
+type StreamVideoFile struct {
+	Index  int    `json:"index"`
+	Name   string `json:"name"`
+	Length int64  `json:"length"`
+}
+
+type RqbitStreamStats struct {
+	State         string `json:"state"`
+	ProgressBytes int64  `json:"progress_bytes"`
+	TotalBytes    int64  `json:"total_bytes"`
+	Live          *struct {
+		Snapshot struct {
+			DownloadedBytes int64 `json:"downloaded_and_checked_bytes"`
+			PeerStats       struct {
+				Live       int `json:"live"`
+				Connecting int `json:"connecting"`
+			} `json:"peer_stats"`
+		} `json:"snapshot"`
+		DownloadSpeed struct {
+			HumanReadable string `json:"human_readable"`
+		} `json:"download_speed"`
+		UploadSpeed struct {
+			HumanReadable string `json:"human_readable"`
+		} `json:"upload_speed"`
+	} `json:"live"`
+}
+
+// ========== FORMATTING & UTILITIES ==========
 
 func formatBytes(b int64) string {
 	const (
@@ -201,6 +248,20 @@ func detectQualityTier(title string) string {
 	return "Standard / General Media"
 }
 
+func detectCodec(title string) string {
+	low := strings.ToLower(title)
+	if strings.Contains(low, "av1") {
+		return "AV1"
+	}
+	if strings.Contains(low, "hevc") || strings.Contains(low, "x265") || strings.Contains(low, "h265") || strings.Contains(low, "h.265") {
+		return "HEVC (x265)"
+	}
+	if strings.Contains(low, "x264") || strings.Contains(low, "h264") || strings.Contains(low, "h.264") || strings.Contains(low, "avc") {
+		return "AVC (x264)"
+	}
+	return "Standard"
+}
+
 func injectTrackers(magnetURI, title string) string {
 	if !strings.HasPrefix(magnetURI, "magnet:?") {
 		return magnetURI
@@ -216,6 +277,186 @@ func injectTrackers(magnetURI, title string) string {
 	}
 	return magnetURI + dn + "&" + trParams
 }
+
+func cleanURLFileName(name string) string {
+	ext := filepath.Ext(name)
+	base := strings.TrimSuffix(filepath.Base(name), ext)
+	reg := regexp.MustCompile(`[^a-zA-Z0-9_\-\.]+`)
+	safeBase := reg.ReplaceAllString(base, "_")
+	safeBase = strings.Trim(safeBase, "_")
+	if safeBase == "" {
+		safeBase = "stream"
+	}
+	if ext == "" {
+		ext = ".mp4"
+	}
+	return safeBase + ext
+}
+
+func getOutboundIP() string {
+	conn, err := net.Dial("udp", "8.8.8.8:80")
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	localAddr := conn.LocalAddr().(*net.UDPAddr)
+	return localAddr.IP.String()
+}
+
+func getTerminalSize(fd int) (int, int) {
+	cols, lines, err := term.GetSize(fd)
+	if err != nil || cols <= 0 {
+		return 80, 24
+	}
+	return cols, lines
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n-1] + "…"
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) > maxRunes {
+		return string(r[:maxRunes-1]) + "…"
+	}
+	return s
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func getItemsPerPage(height int, showFilter bool) int {
+	topH := 2
+	if showFilter {
+		topH = 3
+	}
+	paneHeight := height - 3 - topH
+	usableLines := paneHeight - 2
+	return max(3, (usableLines-1)/2)
+}
+
+func checkDiskSpace(destDir string, requiredBytes int64) (bool, int64) {
+	var stat unix.Statfs_t
+	if err := unix.Statfs(destDir, &stat); err != nil {
+		return true, 0
+	}
+	free := int64(stat.Bavail) * int64(stat.Bsize)
+	if requiredBytes > 0 && free < requiredBytes {
+		return false, free
+	}
+	return true, free
+}
+
+func copyToClipboard(text string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+
+	if _, err := exec.LookPath("termux-clipboard-set"); err == nil {
+		cmd := exec.CommandContext(ctx, "termux-clipboard-set")
+		cmd.Stdin = strings.NewReader(text)
+		if cmd.Run() == nil {
+			return true
+		}
+	}
+	if _, err := exec.LookPath("wl-copy"); err == nil {
+		cmd := exec.CommandContext(ctx, "wl-copy")
+		cmd.Stdin = strings.NewReader(text)
+		if cmd.Run() == nil {
+			return true
+		}
+	}
+	if _, err := exec.LookPath("xclip"); err == nil {
+		cmd := exec.CommandContext(ctx, "xclip", "-selection", "clipboard")
+		cmd.Stdin = strings.NewReader(text)
+		if cmd.Run() == nil {
+			return true
+		}
+	}
+	if _, err := exec.LookPath("pbcopy"); err == nil {
+		cmd := exec.CommandContext(ctx, "pbcopy")
+		cmd.Stdin = strings.NewReader(text)
+		if cmd.Run() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func sendNotification(title, message string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+		if _, err := exec.LookPath("termux-notification"); err == nil {
+			_ = exec.CommandContext(ctx, "termux-notification", "--title", title, "--content", message, "--priority", "high").Run()
+			return
+		}
+		if _, err := exec.LookPath("notify-send"); err == nil {
+			_ = exec.CommandContext(ctx, "notify-send", title, message).Run()
+			return
+		}
+	}()
+}
+
+func openPath(target string) {
+	if _, err := exec.LookPath("termux-open"); err == nil {
+		_ = exec.Command("termux-open", target).Start()
+		return
+	}
+	if _, err := exec.LookPath("xdg-open"); err == nil {
+		_ = exec.Command("xdg-open", target).Start()
+		return
+	}
+	if _, err := exec.LookPath("open"); err == nil {
+		_ = exec.Command("open", target).Start()
+		return
+	}
+}
+
+func openVideoPlayer(streamURL string) {
+	if _, err := exec.LookPath("am"); err == nil {
+		_ = exec.Command("am", "start", "-a", "android.intent.action.VIEW", "-d", streamURL, "-t", "video/*").Start()
+		return
+	}
+	if _, err := exec.LookPath("termux-open-url"); err == nil {
+		_ = exec.Command("termux-open-url", streamURL).Start()
+		return
+	}
+	if _, err := exec.LookPath("xdg-open"); err == nil {
+		_ = exec.Command("xdg-open", streamURL).Start()
+		return
+	}
+}
+
+func getDownloadsDir() string {
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		"/sdcard/Download",
+		filepath.Join(home, "storage/downloads"),
+		filepath.Join(home, "Downloads"),
+	}
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+			if unix.Access(p, unix.W_OK) == nil {
+				return p
+			}
+		}
+	}
+	cwd, _ := os.Getwd()
+	return cwd
+}
+
+// ========== MULTI-TRACKER SCRAPERS ==========
 
 func searchTPB(ctx context.Context, query string) []TorrentItem {
 	endpoint := "https://apibay.org/q.php?q=" + url.QueryEscape(query)
@@ -292,6 +533,7 @@ func searchTPB(ctx context.Context, query string) []TorrentItem {
 			Category: fmt.Sprintf("TPB (%s)", catID),
 			Tier:     tier,
 			Magnet:   magnet,
+			Codec:    detectCodec(name),
 		})
 	}
 	return results
@@ -369,6 +611,7 @@ func searchNyaa(ctx context.Context, query string) []TorrentItem {
 			Category: catStr,
 			Tier:     tier,
 			Magnet:   magnet,
+			Codec:    detectCodec(title),
 		})
 	}
 	return results
@@ -451,6 +694,7 @@ func searchYTS(ctx context.Context, query string) []TorrentItem {
 					Category: "Movies",
 					Tier:     tier,
 					Magnet:   mag,
+					Codec:    detectCodec(title),
 				})
 			}
 		}
@@ -512,107 +756,92 @@ func searchAnimeTosho(ctx context.Context, query string) []TorrentItem {
 			Category: "Anime",
 			Tier:     tier,
 			Magnet:   mag,
+			Codec:    detectCodec(title),
 		})
 	}
 	return results
 }
 
-func getDownloadsDir() string {
-	home, _ := os.UserHomeDir()
-	candidates := []string{
-		"/sdcard/Download",
-		filepath.Join(home, "storage/downloads"),
-		filepath.Join(home, "Downloads"),
-	}
-	for _, p := range candidates {
-		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
-			if unix.Access(p, unix.W_OK) == nil {
-				return p
-			}
-		}
-	}
-	cwd, _ := os.Getwd()
-	return cwd
-}
-
-func checkDiskSpace(destDir string, requiredBytes int64) (bool, int64) {
-	var stat unix.Statfs_t
-	if err := unix.Statfs(destDir, &stat); err != nil {
-		return true, 0
-	}
-	free := int64(stat.Bavail) * int64(stat.Bsize)
-	if requiredBytes > 0 && free < requiredBytes {
-		return false, free
-	}
-	return true, free
-}
-
-func copyToClipboard(text string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+func performSearch(queryStr, sourceFlag string) []TorrentItem {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
-	if _, err := exec.LookPath("termux-clipboard-set"); err == nil {
-		cmd := exec.CommandContext(ctx, "termux-clipboard-set")
-		cmd.Stdin = strings.NewReader(text)
-		if cmd.Run() == nil {
-			return true
-		}
+	var wg sync.WaitGroup
+	var rawResults []TorrentItem
+	var mu sync.Mutex
+
+	src := strings.ToLower(sourceFlag)
+	if src == "all" || src == "tpb" || src == "thepiratebay" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			items := searchTPB(ctx, queryStr)
+			mu.Lock()
+			rawResults = append(rawResults, items...)
+			mu.Unlock()
+		}()
 	}
-	if _, err := exec.LookPath("wl-copy"); err == nil {
-		cmd := exec.CommandContext(ctx, "wl-copy")
-		cmd.Stdin = strings.NewReader(text)
-		if cmd.Run() == nil {
-			return true
-		}
+
+	if src == "all" || src == "yts" || src == "yify" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			items := searchYTS(ctx, queryStr)
+			mu.Lock()
+			rawResults = append(rawResults, items...)
+			mu.Unlock()
+		}()
 	}
-	if _, err := exec.LookPath("xclip"); err == nil {
-		cmd := exec.CommandContext(ctx, "xclip", "-selection", "clipboard")
-		cmd.Stdin = strings.NewReader(text)
-		if cmd.Run() == nil {
-			return true
-		}
+
+	if src == "all" || src == "nyaa" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			items := searchNyaa(ctx, queryStr)
+			mu.Lock()
+			rawResults = append(rawResults, items...)
+			mu.Unlock()
+		}()
 	}
-	if _, err := exec.LookPath("pbcopy"); err == nil {
-		cmd := exec.CommandContext(ctx, "pbcopy")
-		cmd.Stdin = strings.NewReader(text)
-		if cmd.Run() == nil {
-			return true
-		}
+
+	if src == "all" || src == "tosho" || src == "animetosho" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			items := searchAnimeTosho(ctx, queryStr)
+			mu.Lock()
+			rawResults = append(rawResults, items...)
+			mu.Unlock()
+		}()
 	}
-	return false
+
+	wg.Wait()
+
+	// Deduplicate items with identical info_hashes across multi-trackers
+	seenHashes := make(map[string]bool)
+	var dedupedResults []TorrentItem
+	for _, it := range rawResults {
+		key := it.Magnet
+		if idx := strings.Index(key, "xt=urn:btih:"); idx != -1 {
+			hashPart := key[idx+12:]
+			if ampersand := strings.Index(hashPart, "&"); ampersand != -1 {
+				hashPart = hashPart[:ampersand]
+			}
+			key = strings.ToLower(hashPart)
+		}
+		if key != "" && seenHashes[key] {
+			continue
+		}
+		if key != "" {
+			seenHashes[key] = true
+		}
+		dedupedResults = append(dedupedResults, it)
+	}
+	return dedupedResults
 }
 
-func sendNotification(title, message string) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-		defer cancel()
-		if _, err := exec.LookPath("termux-notification"); err == nil {
-			_ = exec.CommandContext(ctx, "termux-notification", "--title", title, "--content", message, "--priority", "high").Run()
-			return
-		}
-		if _, err := exec.LookPath("notify-send"); err == nil {
-			_ = exec.CommandContext(ctx, "notify-send", title, message).Run()
-			return
-		}
-	}()
-}
+// ========== ARIA2 RPC & BANDWIDTH LIMITS ==========
 
-func openPath(target string) {
-	if _, err := exec.LookPath("termux-open"); err == nil {
-		_ = exec.Command("termux-open", target).Start()
-		return
-	}
-	if _, err := exec.LookPath("xdg-open"); err == nil {
-		_ = exec.Command("xdg-open", target).Start()
-		return
-	}
-	if _, err := exec.LookPath("open"); err == nil {
-		_ = exec.Command("open", target).Start()
-		return
-	}
-}
-
-// Aria2 RPC Client
 type AriaTask struct {
 	GID             string   `json:"gid"`
 	Status          string   `json:"status"`
@@ -721,12 +950,11 @@ func ensureAriaDaemon(destDir string) {
 	cfg := loadTorqConfig()
 	trackersArg := strings.Join(topTrackers, ",")
 
-	// 1. Check if an aria2 daemon is already running and has DHT enabled
+	// 1. Check if aria2 daemon is already running
 	if raw, err := ariaRPC("aria2.getGlobalOption", nil); err == nil {
 		var opts map[string]string
 		if json.Unmarshal(raw, &opts) == nil {
 			if opts["enable-dht"] == "true" {
-				// Daemon is alive and healthy, dynamically update directory, trackers, and limits
 				_, _ = ariaRPC("aria2.changeGlobalOption", []interface{}{
 					map[string]string{
 						"dir":                        destDir,
@@ -740,11 +968,11 @@ func ensureAriaDaemon(destDir string) {
 		}
 	}
 
-	// 2. Kill stale or flag-less aria2c daemon
+	// 2. Kill stale aria2c
 	_ = exec.Command("pkill", "-9", "aria2c").Run()
 	time.Sleep(200 * time.Millisecond)
 
-	// 3. Launch aria2c with full BitTorrent, DHT, PEX, and network optimizations
+	// 3. Launch aria2c
 	cmd := exec.Command("aria2c",
 		"--enable-rpc=true",
 		fmt.Sprintf("--rpc-listen-port=%d", RPCPort),
@@ -792,30 +1020,6 @@ func addMagnet(magnet, destDir string) (string, error) {
 	return gid, nil
 }
 
-func getTask(gid string) *AriaTask {
-	raw, err := ariaRPC("aria2.tellStatus", []interface{}{gid})
-	if err != nil {
-		return nil
-	}
-	var t AriaTask
-	if err := json.Unmarshal(raw, &t); err != nil {
-		return nil
-	}
-	return &t
-}
-
-func pauseDownload(gid string) {
-	_, _ = ariaRPC("aria2.pause", []interface{}{gid})
-}
-
-func unpauseDownload(gid string) {
-	_, _ = ariaRPC("aria2.unpause", []interface{}{gid})
-}
-
-func removeDownload(gid string) {
-	_, _ = ariaRPC("aria2.remove", []interface{}{gid})
-}
-
 func getActiveTasks() []AriaTask {
 	var results []AriaTask
 	parseTasks := func(raw json.RawMessage) []AriaTask {
@@ -826,442 +1030,225 @@ func getActiveTasks() []AriaTask {
 	if raw, err := ariaRPC("aria2.tellActive", nil); err == nil {
 		results = append(results, parseTasks(raw)...)
 	}
-	if raw, err := ariaRPC("aria2.tellWaiting", []interface{}{0, 10}); err == nil {
+	if raw, err := ariaRPC("aria2.tellWaiting", []interface{}{0, 20}); err == nil {
 		results = append(results, parseTasks(raw)...)
 	}
 	return results
 }
 
-func hasKeyInput(stdinFd int, timeout time.Duration) bool {
-	var readFds unix.FdSet
-	readFds.Set(stdinFd)
-	tv := unix.NsecToTimeval(timeout.Nanoseconds())
-	n, err := unix.Select(stdinFd+1, &readFds, nil, nil, &tv)
-	return err == nil && n > 0 && readFds.IsSet(stdinFd)
+func getTaskDisplayName(t AriaTask) string {
+	if t.Bittorrent != nil && t.Bittorrent.Info != nil && t.Bittorrent.Info.Name != "" {
+		return t.Bittorrent.Info.Name
+	}
+	if len(t.Files) > 0 && t.Files[0].Path != "" {
+		p := t.Files[0].Path
+		if strings.HasPrefix(p, "[METADATA]") {
+			clean := strings.TrimPrefix(p, "[METADATA]")
+			if unesc, err := url.QueryUnescape(clean); err == nil {
+				return unesc
+			}
+			return clean
+		}
+		return filepath.Base(p)
+	}
+	return "Active Torrent"
 }
 
-func truncateRunes(s string, maxRunes int) string {
-	if maxRunes <= 0 {
-		return ""
+func parseSpeedLimit(s string) (string, error) {
+	s = strings.TrimSpace(strings.ToLower(s))
+	if s == "" || s == "0" || s == "none" || s == "off" || s == "unlimited" || s == "max" {
+		return "0", nil
 	}
-	r := []rune(s)
-	if len(r) > maxRunes {
-		return string(r[:maxRunes])
+	s = strings.TrimSuffix(s, "/s")
+	s = strings.TrimSuffix(s, "ps")
+	s = strings.TrimSuffix(s, "b")
+	s = strings.TrimSuffix(s, "i")
+
+	if strings.HasSuffix(s, "k") {
+		val := strings.TrimSuffix(s, "k")
+		if _, err := strconv.ParseFloat(val, 64); err == nil {
+			return strings.ToUpper(val) + "K", nil
+		}
 	}
-	return s
+	if strings.HasSuffix(s, "m") {
+		val := strings.TrimSuffix(s, "m")
+		if _, err := strconv.ParseFloat(val, 64); err == nil {
+			return strings.ToUpper(val) + "M", nil
+		}
+	}
+	if strings.HasSuffix(s, "g") {
+		val := strings.TrimSuffix(s, "g")
+		if _, err := strconv.ParseFloat(val, 64); err == nil {
+			return strings.ToUpper(val) + "G", nil
+		}
+	}
+	if _, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return s, nil
+	}
+	return "", fmt.Errorf("invalid speed limit '%s'. Examples: 2M, 500K, 0", s)
 }
 
-func readKey(stdinFd int) string {
-	buf := make([]byte, 1)
-	n, err := os.Stdin.Read(buf)
-	if err != nil || n == 0 {
-		return "QUIT"
+func formatSpeedBadge(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "0" {
+		return fmt.Sprintf("%sUnlimited%s (0)", Green, Reset)
 	}
-	b := buf[0]
-	if b == 0x1b { // ESC or escape sequence
-		if hasKeyInput(stdinFd, 50*time.Millisecond) {
-			seq := make([]byte, 16)
-			nSeq, err := os.Stdin.Read(seq)
-			if err == nil && nSeq > 0 {
-				s := string(seq[:nSeq])
-				if strings.HasPrefix(s, "[A") || strings.HasPrefix(s, "OA") {
-					return "UP"
-				}
-				if strings.HasPrefix(s, "[B") || strings.HasPrefix(s, "OB") {
-					return "DOWN"
-				}
-				if strings.HasPrefix(s, "[C") || strings.HasPrefix(s, "OC") {
-					return "RIGHT"
-				}
-				if strings.HasPrefix(s, "[D") || strings.HasPrefix(s, "OD") {
-					return "LEFT"
-				}
-				if strings.HasPrefix(s, "[5~") {
-					return "PAGE_UP"
-				}
-				if strings.HasPrefix(s, "[6~") {
-					return "PAGE_DOWN"
-				}
-				if strings.HasPrefix(s, "[H") || strings.HasPrefix(s, "[1~") {
-					return "HOME"
-				}
-				if strings.HasPrefix(s, "[F") || strings.HasPrefix(s, "[4~") {
-					return "END"
-				}
-			}
-		}
-		return "ESC"
+	if b, err := strconv.ParseInt(s, 10, 64); err == nil && b > 0 {
+		return fmt.Sprintf("%s%s%s", Yellow, formatSpeed(b), Reset)
 	}
-	switch b {
-	case '\r', '\n':
-		return "ENTER"
-	case '\t':
-		return "TAB"
-	case 0x03, 0x04:
-		return "QUIT"
-	case ' ':
-		return "SPACE"
-	case 0x7f, 0x08:
-		return "BACKSPACE"
-	default:
-		return string(b)
-	}
+	return fmt.Sprintf("%s%s/s%s", Yellow, s, Reset)
 }
 
-func runDownloadLoop(initialGID, defaultTitle, srcLabel, destDir string, fd int) {
-	activeGID := initialGID
-	statusMsg := ""
-	isPaused := false
+func handleLimitCommand(downArg, upArg string) {
+	ensureAriaDaemon(getDownloadsDir())
+	cfg := loadTorqConfig()
 
-	for {
-		cols, _, err := term.GetSize(fd)
-		if err != nil || cols <= 0 {
-			cols = 80
-		}
-
-		task := getTask(activeGID)
-		// Auto-transition when metadata fetch finishes and spawns the content download
-		if task != nil && len(task.FollowedBy) > 0 {
-			activeGID = task.FollowedBy[0]
-			task = getTask(activeGID)
-		}
-
-		statusText := "connecting"
-		var total, completed, speed int64
-		var seeders, conns int
-
-		if task != nil {
-			statusText = task.Status
-			total, _ = strconv.ParseInt(task.TotalLength, 10, 64)
-			completed, _ = strconv.ParseInt(task.CompletedLength, 10, 64)
-			speed, _ = strconv.ParseInt(task.DownloadSpeed, 10, 64)
-			seeders, _ = strconv.Atoi(task.NumSeeders)
-			conns, _ = strconv.Atoi(task.Connections)
-
-			// If paused unexpectedly, unpause automatically
-			if statusText == "paused" && !isPaused {
-				unpauseDownload(activeGID)
-			}
-		}
-
-		fileName := defaultTitle
-		var filePath string
-		isMetadataPhase := true
-
-		if task != nil {
-			if task.Bittorrent != nil && task.Bittorrent.Info != nil && task.Bittorrent.Info.Name != "" {
-				fileName = task.Bittorrent.Info.Name
-			}
-			if len(task.Files) > 0 {
-				p := task.Files[0].Path
-				if p != "" && !strings.HasPrefix(p, "[METADATA]") && !strings.HasPrefix(p, "[MEMORY]") {
-					isMetadataPhase = false
-					filePath = p
-					if fileName == defaultTitle {
-						fileName = filepath.Base(p)
-					}
+	if downArg == "" && upArg == "" {
+		liveDown := cfg.MaxDownloadLimit
+		liveUp := cfg.MaxUploadLimit
+		if raw, err := ariaRPC("aria2.getGlobalOption", nil); err == nil {
+			var opts map[string]string
+			if json.Unmarshal(raw, &opts) == nil {
+				if d, ok := opts["max-overall-download-limit"]; ok && d != "" {
+					liveDown = d
+				}
+				if u, ok := opts["max-overall-upload-limit"]; ok && u != "" {
+					liveUp = u
 				}
 			}
 		}
 
-		pct := 0.0
-		if total > 0 && !isMetadataPhase {
-			pct = (float64(completed) / float64(total)) * 100.0
-		}
-		var etaSec int64
-		if speed > 0 && total > completed {
-			etaSec = (total - completed) / speed
-		}
-
-		var frame []string
-		divLen := cols - 2
-		if divLen > 78 {
-			divLen = 78
-		}
-		if divLen < 1 {
-			divLen = 1
-		}
-
-		if srcLabel == "ThePirateBay" {
-			srcLabel = "TPB"
-		}
-		hdr := fmt.Sprintf("%s%s⚡ TORQ DOWNLOAD MANAGER%s %s───%s %s%s[%s]%s", Bold, Cyan, Reset, Dim, Reset, Bold, Magenta, srcLabel, Reset)
-		frame = append(frame, "\r"+hdr+ClearLine)
-		frame = append(frame, "\r"+Dim+strings.Repeat("━", divLen)+Reset+ClearLine)
-
-		fnDisp := truncateRunes(fileName, cols-8)
-		frame = append(frame, "\r"+fmt.Sprintf("%sFile:%s %s%s%s", Bold, Reset, White, fnDisp, Reset)+ClearLine)
-		frame = append(frame, "\r"+fmt.Sprintf("%sDest:%s %s%s%s", Bold, Reset, Dim, truncateRunes(destDir, cols-8), Reset)+ClearLine)
-
-		badge := ""
-		switch {
-		case isMetadataPhase:
-			badge = fmt.Sprintf("%s◐ CONNECTING & FETCHING METADATA...%s", Magenta, Reset)
-		case statusText == "active":
-			badge = fmt.Sprintf("%s● DOWNLOADING%s", Green, Reset)
-		case statusText == "paused":
-			badge = fmt.Sprintf("%s❚❚ PAUSED%s", Yellow, Reset)
-		case statusText == "complete":
-			badge = fmt.Sprintf("%s%s✔ COMPLETED%s", Bold, Cyan, Reset)
-		case statusText == "removed":
-			badge = fmt.Sprintf("%s✖ CANCELLED%s", Red, Reset)
-		case statusText == "error":
-			badge = fmt.Sprintf("%s✖ ERROR%s", Red, Reset)
-		default:
-			badge = fmt.Sprintf("%s● %s%s", Yellow, strings.ToUpper(statusText), Reset)
-		}
-
-		frame = append(frame, "\r"+fmt.Sprintf("%sStatus:%s %s   %sPeers:%s %d (%d seeds)", Bold, Reset, badge, Bold, Reset, conns, seeders)+ClearLine)
-
-		barWidth := cols - 18
-		if barWidth < 12 {
-			barWidth = 12
-		}
-		if barWidth > 36 {
-			barWidth = 36
-		}
-
-		filled := int(float64(barWidth) * pct / 100.0)
-		if filled > barWidth {
-			filled = barWidth
-		}
-		empty := barWidth - filled
-		if empty < 0 {
-			empty = 0
-		}
-
-		fillStr := fmt.Sprintf("%s%s%s%s", Bold, Cyan, strings.Repeat("█", filled), Reset)
-		emptyStr := fmt.Sprintf("%s%s%s", Dim, strings.Repeat("░", empty), Reset)
-		barDisplay := fmt.Sprintf("[%s%s] %s%s%5.1f%%%s", fillStr, emptyStr, Bold, White, pct, Reset)
-		frame = append(frame, "\r"+barDisplay+ClearLine)
-
-		if isMetadataPhase {
-			frame = append(frame, "\r"+fmt.Sprintf("%sFinding swarm seeds & resolving pieces...%s", Dim, Reset)+ClearLine)
-		} else {
-			cfg := loadTorqConfig()
-			capStr := ""
-			if cfg.MaxDownloadLimit != "0" {
-				capStr = fmt.Sprintf(" %s[Cap: %s]%s", Yellow, cfg.MaxDownloadLimit, Reset)
-			}
-			metrics := fmt.Sprintf("%sSpeed:%s %s%-9s%s%s %sData:%s %s/%s  %sETA:%s %s%s%s",
-				Bold, Reset, Green, formatSpeed(speed), Reset, capStr,
-				Bold, Reset, formatBytes(completed), formatBytes(total),
-				Bold, Reset, Yellow, formatTime(etaSec), Reset)
-			frame = append(frame, "\r"+metrics+ClearLine)
-		}
-
-		if statusMsg != "" {
-			frame = append(frame, "\r"+fmt.Sprintf("%sℹ %s%s", Cyan, statusMsg, Reset)+ClearLine)
-			statusMsg = ""
-		} else {
-			frame = append(frame, "\r"+Dim+strings.Repeat("━", divLen)+Reset+ClearLine)
-		}
-
-		var controls string
-		if statusText == "complete" && !isMetadataPhase {
-			controls = fmt.Sprintf("%s[Enter/q]%s Return   %s[o]%s Open in Player", Bold, Reset, Bold, Reset)
-		} else if statusText == "removed" || statusText == "error" {
-			controls = fmt.Sprintf("%s[Enter/q]%s Return", Bold, Reset)
-		} else {
-			pLabel := "Pause"
-			if isPaused {
-				pLabel = "Resume"
-			}
-			controls = fmt.Sprintf("%s[p]%s %s  %s[b]%s Background  %s[c]%s Cancel  %s[q]%s Return", Bold, Reset, pLabel, Bold, Reset, Bold, Reset, Bold, Reset)
-		}
-		frame = append(frame, "\r"+controls+ClearLine)
-
-		fmt.Print(MoveTop + strings.Join(frame, "\r\n") + "\r")
-
-		if statusText == "complete" && !isMetadataPhase {
-			sendNotification("Torq Download Complete!", fileName+" finished downloading.")
-			k := readKey(fd)
-			if strings.ToLower(k) == "o" && filePath != "" {
-				openPath(filePath)
-			}
-			return
-		}
-
-		if statusText == "removed" || statusText == "error" {
-			_ = readKey(fd)
-			return
-		}
-
-		if hasKeyInput(fd, 400*time.Millisecond) {
-			k := readKey(fd)
-			switch strings.ToLower(k) {
-			case "p", "space":
-				if activeGID != "" {
-					if isPaused {
-						unpauseDownload(activeGID)
-						isPaused = false
-						statusMsg = "Download Resumed"
-					} else {
-						pauseDownload(activeGID)
-						isPaused = true
-						statusMsg = "Download Paused"
-					}
-				}
-			case "c", "x":
-				if activeGID != "" {
-					removeDownload(activeGID)
-					statusMsg = "Download Cancelled"
-				}
-			case "b", "q", "quit", "esc":
-				return
-			}
-		}
-	}
-}
-
-func downloadDashboard(item TorrentItem, destDir string) {
-	ensureAriaDaemon(destDir)
-
-	fd := int(os.Stdin.Fd())
-	fmt.Print("\033[?1049h\033[?25l" + ClearScrn)
-	defer fmt.Print("\033[?25h\033[?1049l\r\n")
-
-	activeGID, err := addMagnet(item.Magnet, destDir)
-	if err != nil {
-		fmt.Printf("\r\n%s%s✖ Failed to start download: %v%s\r\n", Bold, Red, err, Reset)
-		fmt.Printf("\r\n%sPress any key to return to search...%s", Dim, Reset)
-		_ = readKey(fd)
+		fmt.Printf("\r\n%s%s⚡ TORQ BANDWIDTH LIMITER%s\r\n", Bold, Cyan, Reset)
+		fmt.Printf("%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\r\n", Dim, Reset)
+		fmt.Printf("  %sDownload Cap:%s  %s\r\n", Bold, Reset, formatSpeedBadge(liveDown))
+		fmt.Printf("  %sUpload Cap:  %s  %s\r\n", Bold, Reset, formatSpeedBadge(liveUp))
+		fmt.Printf("%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\r\n", Dim, Reset)
+		fmt.Printf(" %sUsage:%s\r\n", Bold, Reset)
+		fmt.Printf("   torq limit <speed>       %s(e.g., torq limit 2M, torq limit 500K)%s\r\n", Dim, Reset)
+		fmt.Printf("   torq limit <down> <up>   %s(e.g., torq limit 3M 500K)%s\r\n", Dim, Reset)
+		fmt.Printf("   torq limit 0             %s(Remove all caps / Full unlimited speed)%s\r\n\r\n", Dim, Reset)
 		return
 	}
 
-	runDownloadLoop(activeGID, item.Title, item.Source, destDir, fd)
-}
-
-var videoExts = map[string]bool{
-	".mp4":  true,
-	".mkv":  true,
-	".avi":  true,
-	".mov":  true,
-	".wmv":  true,
-	".webm": true,
-	".flv":  true,
-	".m4v":  true,
-	".ts":   true,
-	".m2ts": true,
-}
-
-type RqbitStreamStats struct {
-	State         string `json:"state"`
-	ProgressBytes int64  `json:"progress_bytes"`
-	TotalBytes    int64  `json:"total_bytes"`
-	Live          *struct {
-		Snapshot struct {
-			DownloadedBytes int64 `json:"downloaded_and_checked_bytes"`
-			PeerStats       struct {
-				Live       int `json:"live"`
-				Connecting int `json:"connecting"`
-			} `json:"peer_stats"`
-		} `json:"snapshot"`
-		DownloadSpeed struct {
-			HumanReadable string `json:"human_readable"`
-		} `json:"download_speed"`
-		UploadSpeed struct {
-			HumanReadable string `json:"human_readable"`
-		} `json:"upload_speed"`
-	} `json:"live"`
-}
-
-type StreamVideoFile struct {
-	Index  int
-	Name   string
-	Length int64
-}
-
-func getOutboundIP() string {
-	conn, err := net.Dial("udp", "8.8.8.8:80")
+	parsedDown, err := parseSpeedLimit(downArg)
 	if err != nil {
-		return ""
+		fmt.Printf("\r\n%s✖ %v%s\r\n\r\n", Red, err, Reset)
+		return
 	}
-	defer conn.Close()
-	localAddr := conn.LocalAddr().(*net.UDPAddr)
-	return localAddr.IP.String()
+
+	parsedUp := cfg.MaxUploadLimit
+	if upArg != "" {
+		u, err := parseSpeedLimit(upArg)
+		if err != nil {
+			fmt.Printf("\r\n%s✖ %v%s\r\n\r\n", Red, err, Reset)
+			return
+		}
+		parsedUp = u
+	}
+
+	changeOpts := map[string]string{
+		"max-overall-download-limit": parsedDown,
+		"max-overall-upload-limit":   parsedUp,
+	}
+	_, err = ariaRPC("aria2.changeGlobalOption", []interface{}{changeOpts})
+	if err != nil {
+		fmt.Printf("\r\n%s✖ Failed communicating with aria2 daemon: %v%s\r\n\r\n", Red, err, Reset)
+		return
+	}
+
+	cfg.MaxDownloadLimit = parsedDown
+	cfg.MaxUploadLimit = parsedUp
+	_ = saveTorqConfig(cfg)
+
+	fmt.Printf("\r\n%s%s⚡ TORQ BANDWIDTH LIMITER UPDATED%s\r\n", Bold, Green, Reset)
+	fmt.Printf("%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\r\n", Dim, Reset)
+	fmt.Printf("  %s✔ Download Cap:%s  %s\r\n", Bold, Reset, formatSpeedBadge(parsedDown))
+	fmt.Printf("  %s✔ Upload Cap:  %s  %s\r\n", Bold, Reset, formatSpeedBadge(parsedUp))
+	fmt.Printf("%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\r\n", Dim, Reset)
+	if parsedDown != "0" {
+		fmt.Printf(" Active and future background downloads will respect this limit.\r\n")
+		fmt.Printf(" %sTo remove limit anytime: torq limit 0%s\r\n\r\n", Dim, Reset)
+	} else {
+		fmt.Printf(" Speed limits removed. Downloading at maximum connection rate!\r\n\r\n")
+	}
 }
 
-func getTerminalSize(fd int) (int, int) {
-	cols, lines, err := term.GetSize(fd)
-	if err != nil || cols <= 0 {
-		return 80, 24
+func pauseDownloads(target string) {
+	ensureAriaDaemon(getDownloadsDir())
+	active := getActiveTasks()
+	if len(active) == 0 {
+		fmt.Printf("%sNo active downloads to pause.%s\n", Yellow, Reset)
+		return
 	}
-	return cols, lines
+	if target == "all" || target == "" {
+		_, _ = ariaRPC("aria2.pauseAll", nil)
+		fmt.Printf("%s✔ Paused all active downloads.%s\n", Green, Reset)
+		return
+	}
+	num, err := strconv.Atoi(target)
+	if err == nil && num >= 1 && num <= len(active) {
+		t := active[num-1]
+		_, _ = ariaRPC("aria2.pause", []interface{}{t.GID})
+		fmt.Printf("%s✔ Paused download #%d.%s\n", Green, num, Reset)
+		return
+	}
+	fmt.Printf("%sInvalid download index: %s%s\n", Red, target, Reset)
 }
 
-func cleanURLFileName(name string) string {
-	ext := filepath.Ext(name)
-	base := strings.TrimSuffix(filepath.Base(name), ext)
-	reg := regexp.MustCompile(`[^a-zA-Z0-9_\-\.]+`)
-	safeBase := reg.ReplaceAllString(base, "_")
-	safeBase = strings.Trim(safeBase, "_")
-	if safeBase == "" {
-		safeBase = "stream"
+func resumeDownloads(target string) {
+	ensureAriaDaemon(getDownloadsDir())
+	active := getActiveTasks()
+	if len(active) == 0 {
+		fmt.Printf("%sNo downloads to resume.%s\n", Yellow, Reset)
+		return
 	}
-	if ext == "" {
-		ext = ".mp4"
+	if target == "all" || target == "" {
+		_, _ = ariaRPC("aria2.unpauseAll", nil)
+		fmt.Printf("%s✔ Resumed all downloads.%s\n", Green, Reset)
+		return
 	}
-	return safeBase + ext
+	num, err := strconv.Atoi(target)
+	if err == nil && num >= 1 && num <= len(active) {
+		t := active[num-1]
+		_, _ = ariaRPC("aria2.unpause", []interface{}{t.GID})
+		fmt.Printf("%s✔ Resumed download #%d.%s\n", Green, num, Reset)
+		return
+	}
+	fmt.Printf("%sInvalid download index: %s%s\n", Red, target, Reset)
 }
 
-func detectCodec(title string) string {
-	low := strings.ToLower(title)
-	if strings.Contains(low, "av1") {
-		return "AV1"
+func cancelDownloads(target string) {
+	ensureAriaDaemon(getDownloadsDir())
+	active := getActiveTasks()
+	if len(active) == 0 {
+		fmt.Printf("%sNo active downloads to cancel.%s\n", Yellow, Reset)
+		return
 	}
-	if strings.Contains(low, "hevc") || strings.Contains(low, "x265") || strings.Contains(low, "h265") || strings.Contains(low, "h.265") {
-		return "HEVC (x265)"
+	if target == "all" || target == "" {
+		for _, t := range active {
+			_, _ = ariaRPC("aria2.remove", []interface{}{t.GID})
+		}
+		_, _ = ariaRPC("aria2.purgeDownloadResult", nil)
+		fmt.Printf("%s✔ Cancelled all active downloads.%s\n", Green, Reset)
+		return
 	}
-	if strings.Contains(low, "x264") || strings.Contains(low, "h264") || strings.Contains(low, "h.264") || strings.Contains(low, "avc") {
-		return "AVC (x264)"
+	num, err := strconv.Atoi(target)
+	if err == nil && num >= 1 && num <= len(active) {
+		t := active[num-1]
+		_, _ = ariaRPC("aria2.remove", []interface{}{t.GID})
+		_, _ = ariaRPC("aria2.purgeDownloadResult", nil)
+		fmt.Printf("%s✔ Cancelled download #%d.%s\n", Green, num, Reset)
+		return
 	}
-	return "Standard"
+	fmt.Printf("%sInvalid download index: %s%s\n", Red, target, Reset)
 }
 
-func drawConnectingFrame(fd int, title, message string, spinIdx int) {
-	spinChars := []string{"◐", "◓", "◑", "◒"}
-	spinner := spinChars[spinIdx%len(spinChars)]
-	cols, lines := getTerminalSize(fd)
-	divLen := cols - 4
-	if divLen < 40 {
-		divLen = 40
-	}
+// ========== RQBIT STREAMING ENGINE (ZERO-DISK) ==========
 
-	var frame []string
-	hdr := fmt.Sprintf("%s%s⚡ TORQ STREAM ENGINE%s | %s%sZERO-DISK MODE%s", Bold, Cyan, Reset, Bold, Green, Reset)
-	frame = append(frame, "\r"+hdr+ClearLine)
-	frame = append(frame, "\r"+Dim+strings.Repeat("━", divLen)+Reset+ClearLine)
-
-	dispTitle := title
-	if len(dispTitle) > cols-12 {
-		dispTitle = dispTitle[:cols-15] + "..."
-	}
-	frame = append(frame, "\r"+fmt.Sprintf(" %sTitle:%s  %s%s%s", Bold, Reset, Bold, dispTitle, Reset)+ClearLine)
-	frame = append(frame, "\r"+fmt.Sprintf(" %sStatus:%s %s%s %s%s", Bold, Reset, Cyan, spinner, message, Reset)+ClearLine)
-	frame = append(frame, "\r"+ClearLine)
-
-	frame = append(frame, "\r"+fmt.Sprintf(" %s🔒 ZERO-DISK GUARANTEE:%s", Yellow, Reset)+ClearLine)
-	frame = append(frame, "\r"+fmt.Sprintf(" %sEphemeral cache active. No file is saved to Downloads.%s", Dim, Reset)+ClearLine)
-	frame = append(frame, "\r"+fmt.Sprintf(" %sBandwidth is isolated exclusively to your selected video.%s", Dim, Reset)+ClearLine)
-
-	for len(frame) < lines-2 {
-		frame = append(frame, "\r"+ClearLine)
-	}
-
-	frame = append(frame, "\r"+Dim+strings.Repeat("━", divLen)+Reset+ClearLine)
-	footer := fmt.Sprintf("%s[q]%s Cancel", Bold, Reset)
-	frame = append(frame, "\r"+footer+ClearLine)
-
-	fmt.Print(MoveTop + strings.Join(frame, "\r\n") + "\r")
-}
-
-func startRqbitServer(cacheDir string, title string, fd int) (*exec.Cmd, error) {
+func startRqbitServer(cacheDir string) (*exec.Cmd, error) {
 	if _, err := exec.LookPath("rqbit"); err != nil {
 		return nil, fmt.Errorf("'rqbit' streaming engine is not installed. Run: pkg install rqbit")
 	}
-
-	drawConnectingFrame(fd, title, "Initializing stream engine...", 0)
 
 	_ = exec.Command("pkill", "-9", "rqbit").Run()
 	time.Sleep(150 * time.Millisecond)
@@ -1281,7 +1268,6 @@ func startRqbitServer(cacheDir string, title string, fd int) (*exec.Cmd, error) 
 	client := &http.Client{Timeout: 300 * time.Millisecond}
 	testURL := fmt.Sprintf("http://127.0.0.1:%d/", StreamPort)
 	for i := 0; i < 35; i++ {
-		drawConnectingFrame(fd, title, "Starting local stream server...", i)
 		time.Sleep(80 * time.Millisecond)
 		resp, err := client.Get(testURL)
 		if err == nil && resp.StatusCode == 200 {
@@ -1395,128 +1381,386 @@ func startStreamGateway(torrentID, fileIdx int, cleanFileName string) *http.Serv
 	return server
 }
 
-func openVideoPlayer(streamURL string) {
-	if _, err := exec.LookPath("am"); err == nil {
-		_ = exec.Command("am", "start", "-a", "android.intent.action.VIEW", "-d", streamURL, "-t", "video/*").Start()
-		return
-	}
-	if _, err := exec.LookPath("termux-open-url"); err == nil {
-		_ = exec.Command("termux-open-url", streamURL).Start()
-		return
-	}
-	if _, err := exec.LookPath("xdg-open"); err == nil {
-		_ = exec.Command("xdg-open", streamURL).Start()
-		return
-	}
-}
+// ========== TOKYO NIGHT THEME & STYLES ==========
 
-func selectEpisodeInteractive(videoFiles []StreamVideoFile, fd int) (StreamVideoFile, bool) {
-	if len(videoFiles) == 1 {
-		return videoFiles[0], true
-	}
+var (
+	tokyoBg          = lipgloss.Color("#1a1b26")
+	tokyoBgDark      = lipgloss.Color("#16161e")
+	tokyoBgHighlight = lipgloss.Color("#24283b")
+	tokyoBorder      = lipgloss.Color("#3b4261")
+	tokyoFg          = lipgloss.Color("#c0caf5")
+	tokyoFgDim       = lipgloss.Color("#565f89")
+	tokyoCyan        = lipgloss.Color("#7dcfff")
+	tokyoGreen       = lipgloss.Color("#9ece6a")
+	tokyoYellow      = lipgloss.Color("#e0af68")
+	tokyoRed         = lipgloss.Color("#f7768e")
+	tokyoMagenta     = lipgloss.Color("#bb9af7")
 
-	selectedIdx := 0
-	for {
-		cols, lines := getTerminalSize(fd)
-		divLen := cols - 4
-		if divLen < 40 {
-			divLen = 40
-		}
+	styleTabActive = lipgloss.NewStyle().
+			Background(lipgloss.Color("#33467C")).
+			Foreground(lipgloss.Color("#ffffff")).
+			Bold(true).
+			Padding(0, 2)
 
-		var frame []string
-		hdr := fmt.Sprintf("%s%s⚡ TORQ STREAM | SELECT EPISODE / FILE%s", Bold, Cyan, Reset)
-		frame = append(frame, "\r"+hdr+ClearLine)
-		frame = append(frame, "\r"+Dim+strings.Repeat("━", divLen)+Reset+ClearLine)
-		frame = append(frame, "\r"+fmt.Sprintf(" %sMulti-file release (%d videos). Choose which to stream:%s", Bold, len(videoFiles), Reset)+ClearLine)
-		frame = append(frame, "\r"+ClearLine)
+	styleTabInactive = lipgloss.NewStyle().
+				Background(tokyoBgDark).
+				Foreground(tokyoFgDim).
+				Padding(0, 2)
 
-		maxShow := lines - 8
-		if maxShow < 4 {
-			maxShow = 4
-		}
-		if maxShow > len(videoFiles) {
-			maxShow = len(videoFiles)
-		}
+	styleHeader = lipgloss.NewStyle().
+			Background(tokyoBgDark).
+			Border(lipgloss.NormalBorder(), false, false, true, false).
+			BorderForeground(tokyoBorder)
 
-		startIdx := 0
-		if selectedIdx >= maxShow {
-			startIdx = selectedIdx - maxShow + 1
-		}
-		endIdx := startIdx + maxShow
-		if endIdx > len(videoFiles) {
-			endIdx = len(videoFiles)
-		}
+	stylePane = lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(tokyoBorder).
+			Padding(0, 1)
 
-		for i := startIdx; i < endIdx; i++ {
-			f := videoFiles[i]
-			fName := f.Name
-			if len(fName) > cols-20 {
-				fName = fName[:cols-23] + "..."
-			}
-			if i == selectedIdx {
-				frame = append(frame, "\r"+fmt.Sprintf(" %s%s➔ [%2d] %s (%s)%s", Bold, Cyan, i+1, fName, formatBytes(f.Length), Reset)+ClearLine)
-			} else {
-				frame = append(frame, "\r"+fmt.Sprintf("    [%2d] %s %s(%s)%s", i+1, fName, Dim, formatBytes(f.Length), Reset)+ClearLine)
-			}
-		}
+	stylePaneFocused = lipgloss.NewStyle().
+				Border(lipgloss.RoundedBorder()).
+				BorderForeground(tokyoCyan).
+				Padding(0, 1)
 
-		for len(frame) < lines-3 {
-			frame = append(frame, "\r"+ClearLine)
-		}
+	styleBadgeSource = lipgloss.NewStyle().
+				Background(tokyoBgHighlight).Foreground(tokyoMagenta).
+				Padding(0, 1).Bold(true)
 
-		frame = append(frame, "\r"+Dim+strings.Repeat("━", divLen)+Reset+ClearLine)
-		frame = append(frame, "\r"+fmt.Sprintf("%s[▲/▼]%s Navigate  %s[Enter]%s Stream File  %s[q]%s Cancel", Bold, Reset, Bold, Reset, Bold, Reset)+ClearLine)
+	styleBadgeSeedersHigh = lipgloss.NewStyle().Foreground(tokyoGreen).Bold(true)
+	styleBadgeSeedersMid  = lipgloss.NewStyle().Foreground(tokyoYellow).Bold(true)
+	styleBadgeSeedersLow  = lipgloss.NewStyle().Foreground(tokyoRed).Bold(true)
 
-		fmt.Print(MoveTop + strings.Join(frame, "\r\n") + "\r")
+	styleStatusBar = lipgloss.NewStyle().
+			Background(tokyoBgDark).Foreground(tokyoFgDim).Padding(0, 1)
 
-		k := readKey(fd)
-		switch strings.ToLower(k) {
-		case "up", "k":
-			if selectedIdx > 0 {
-				selectedIdx--
-			}
-		case "down", "j":
-			if selectedIdx < len(videoFiles)-1 {
-				selectedIdx++
-			}
-		case "enter", "space":
-			return videoFiles[selectedIdx], true
-		case "q", "quit", "esc":
-			return StreamVideoFile{}, false
-		}
+	styleTitle    = lipgloss.NewStyle().Bold(true).Foreground(tokyoFg)
+	styleDim      = lipgloss.NewStyle().Foreground(tokyoFgDim)
+	styleAccent   = lipgloss.NewStyle().Foreground(tokyoCyan).Bold(true)
+	styleGreen    = lipgloss.NewStyle().Foreground(tokyoGreen)
+	styleYellow   = lipgloss.NewStyle().Foreground(tokyoYellow)
+	styleRed      = lipgloss.NewStyle().Foreground(tokyoRed)
+)
+
+func getHealthBadge(seeders int) (string, lipgloss.Style) {
+	switch {
+	case seeders >= 100:
+		return "🟢 Ultra Healthy", styleBadgeSeedersHigh
+	case seeders >= 30:
+		return "🟢 Healthy", styleBadgeSeedersHigh
+	case seeders >= 8:
+		return "🟡 Medium", styleBadgeSeedersMid
+	case seeders > 0:
+		return "🟠 Low Seeds", styleBadgeSeedersLow
+	default:
+		return "🔴 No Seeds", lipgloss.NewStyle().Foreground(tokyoRed)
 	}
 }
 
-func addRqbitTorrent(magnetURI, title string, fd int) (int, int, string, int64, error) {
-	spinIdx := 0
+func getCodecBadge(codec string) string {
+	c := strings.ToLower(codec)
+	switch {
+	case strings.Contains(c, "hevc"), strings.Contains(c, "x265"):
+		return "HEVC x265"
+	case strings.Contains(c, "avc"), strings.Contains(c, "x264"):
+		return "AVC x264"
+	case strings.Contains(c, "av1"):
+		return "AV1"
+	default:
+		return codec
+	}
+}
 
-	type addPostResult struct {
-		torrentID int
-		files     []struct {
-			Name   string `json:"name"`
-			Length int64  `json:"length"`
-		}
-		err error
+func renderProgressBar(percent float64, width int, color lipgloss.Color) string {
+	if width < 6 {
+		width = 6
+	}
+	filled := int(math.Round(percent / 100 * float64(width)))
+	if filled > width {
+		filled = width
+	}
+	empty := width - filled
+	barStyle := lipgloss.NewStyle().Foreground(color)
+	emptyStyle := lipgloss.NewStyle().Foreground(tokyoBorder)
+	filledPart := barStyle.Render(strings.Repeat("█", filled))
+	emptyPart := emptyStyle.Render(strings.Repeat("░", empty))
+	return fmt.Sprintf("%s%s", filledPart, emptyPart)
+}
+
+// ========== BUBBLE TEA ARCHITECTURE ==========
+
+type tabID int
+
+const (
+	TabSearch tabID = iota
+	TabDownloads
+	TabStream
+	TabSettings
+)
+
+type StreamLifecycleState int
+
+const (
+	StreamStateIdle StreamLifecycleState = iota
+	StreamStateConnecting
+	StreamStateSelectingEpisode
+	StreamStateBuffering
+	StreamStatePlaying
+	StreamStateError
+)
+
+type searchFinishedMsg []TorrentItem
+type tasksUpdateMsg []AriaTask
+
+type streamConnectingStatusMsg string
+type streamFilesResolvedMsg struct {
+	item      TorrentItem
+	torrentID int
+	files     []StreamVideoFile
+	cacheDir  string
+	rqCmd     *exec.Cmd
+}
+type streamLiveReadyMsg struct {
+	item       TorrentItem
+	torrentID  int
+	fileIdx    int
+	fileName   string
+	cleanName  string
+	fileSize   int64
+	codec      string
+	streamURL  string
+	lanURL     string
+	cacheDir   string
+	rqCmd      *exec.Cmd
+	gateway    *http.Server
+}
+type streamStatsTickMsg *RqbitStreamStats
+type streamErrMsg string
+
+type model struct {
+	width, height int
+	activeTab     tabID
+	tabs          []string
+
+	// Tab 1: Search
+	searchInput  textinput.Model
+	spinner      spinner.Model
+	results      []TorrentItem
+	filtered     []TorrentItem
+	cursor       int
+	scrollOffset int
+	searchFilter string
+	tierIdx      int
+	sourceIdx    int
+	loading      bool
+	initialQuery string
+	sourceFlag   string
+	qualityFlag  string
+
+	// Tab 2: Downloads
+	tasks    []AriaTask
+	dlCursor int
+
+	// Tab 3: Stream Engine
+	streamState     StreamLifecycleState
+	streamStatusMsg string
+	streamItem      TorrentItem
+	streamTorrentID int
+	streamFiles     []StreamVideoFile
+	streamFileCur   int
+	streamChosen    StreamVideoFile
+	streamCleanName string
+	streamURL       string
+	streamLanURL    string
+	streamCodec     string
+	streamCacheDir  string
+	streamCmd       *exec.Cmd
+	streamGateway   *http.Server
+	streamStats     *RqbitStreamStats
+	streamError     string
+	streamPlayerRan bool
+	streamPaused    bool
+
+	// Tab 4: Settings
+	config TorqConfig
+
+	// UI Overlays
+	showFilterInput bool
+	filterInput     textinput.Model
+	statusMsg       string
+	statusExpiry    time.Time
+}
+
+func initialModel(query, sourceFlag, qualityFlag string, startTab tabID) model {
+	ti := textinput.New()
+	ti.Placeholder = "Search anime, movies, series... (e.g. Frieren 1080p)"
+	if query == "" && startTab == TabSearch {
+		ti.Focus()
+	} else {
+		ti.Blur()
+	}
+	ti.CharLimit = 200
+	ti.Width = 50
+	ti.PromptStyle = lipgloss.NewStyle().Foreground(tokyoCyan)
+	ti.TextStyle = lipgloss.NewStyle().Foreground(tokyoFg)
+	if query != "" {
+		ti.SetValue(query)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
+	fi := textinput.New()
+	fi.Placeholder = "filter results..."
+	fi.CharLimit = 100
+	fi.Width = 30
 
-	postChan := make(chan addPostResult, 1)
-	go func() {
-		client := &http.Client{Timeout: 90 * time.Second}
-		addURL := fmt.Sprintf("http://127.0.0.1:%d/torrents", StreamPort)
-		req, err := http.NewRequestWithContext(ctx, "POST", addURL, strings.NewReader(magnetURI))
+	sp := spinner.New()
+	sp.Spinner = spinner.Dot
+	sp.Style = lipgloss.NewStyle().Foreground(tokyoCyan)
+
+	m := model{
+		activeTab:    startTab,
+		tabs:         []string{"1: Search & Discover", "2: Active Downloads", "3: Stream Dashboard", "4: Settings"},
+		searchInput:  ti,
+		filterInput:  fi,
+		spinner:      sp,
+		initialQuery: query,
+		sourceFlag:   sourceFlag,
+		qualityFlag:  qualityFlag,
+		tierIdx:      0,
+		sourceIdx:    0,
+		config:       loadTorqConfig(),
+		streamState:  StreamStateIdle,
+	}
+	if query != "" && startTab == TabSearch {
+		m.loading = true
+	}
+	return m
+}
+
+func (m model) Init() tea.Cmd {
+	cmds := []tea.Cmd{tea.EnterAltScreen, m.spinner.Tick, textinput.Blink}
+	if m.initialQuery != "" && m.activeTab == TabSearch {
+		cmds = append(cmds, func() tea.Msg {
+			res := performSearch(m.initialQuery, m.sourceFlag)
+			return searchFinishedMsg(res)
+		})
+	}
+	cmds = append(cmds, m.pollTasks())
+	return tea.Batch(cmds...)
+}
+
+func (m model) pollTasks() tea.Cmd {
+	return tea.Tick(800*time.Millisecond, func(t time.Time) tea.Msg {
+		return tasksUpdateMsg(getActiveTasks())
+	})
+}
+
+func (m model) pollStreamStats() tea.Cmd {
+	if m.streamState != StreamStateBuffering && m.streamState != StreamStatePlaying {
+		return nil
+	}
+	torrentID := m.streamTorrentID
+	return tea.Tick(600*time.Millisecond, func(t time.Time) tea.Msg {
+		client := &http.Client{Timeout: 1 * time.Second}
+		statsURL := fmt.Sprintf("http://127.0.0.1:%d/torrents/%d/stats/v1", StreamPort, torrentID)
+		resp, err := client.Get(statsURL)
 		if err != nil {
-			postChan <- addPostResult{err: err}
-			return
+			return streamStatsTickMsg(nil)
+		}
+		defer resp.Body.Close()
+		var stats RqbitStreamStats
+		if err := json.NewDecoder(resp.Body).Decode(&stats); err == nil {
+			return streamStatsTickMsg(&stats)
+		}
+		return streamStatsTickMsg(nil)
+	})
+}
+
+func (m *model) applyFilters() {
+	tierFilters := append([]string{"ALL"}, qualityOrder...)
+	sourceFilters := []string{"ALL", "ThePirateBay", "YTS", "Nyaa", "AnimeTosho"}
+
+	targetTier := tierFilters[m.tierIdx]
+	targetSource := sourceFilters[m.sourceIdx]
+
+	var filtered []TorrentItem
+	for _, it := range m.results {
+		if targetTier != "ALL" && it.Tier != targetTier {
+			continue
+		}
+		if targetSource != "ALL" && it.Source != targetSource {
+			continue
+		}
+		if m.searchFilter != "" && !strings.Contains(strings.ToLower(it.Title), strings.ToLower(m.searchFilter)) {
+			continue
+		}
+		filtered = append(filtered, it)
+	}
+	sort.Slice(filtered, func(i, j int) bool {
+		return filtered[i].Seeders > filtered[j].Seeders
+	})
+	m.filtered = filtered
+	m.cursor = 0
+	m.scrollOffset = 0
+}
+
+func (m *model) cleanupStream() {
+	if m.streamGateway != nil {
+		_ = m.streamGateway.Close()
+		m.streamGateway = nil
+	}
+	if m.streamTorrentID > 0 {
+		deleteRqbitTorrent(m.streamTorrentID)
+	}
+	if m.streamCmd != nil && m.streamCmd.Process != nil {
+		_ = m.streamCmd.Process.Kill()
+		_ = m.streamCmd.Wait()
+		m.streamCmd = nil
+	}
+	_ = exec.Command("pkill", "-9", "rqbit").Run()
+	if m.streamCacheDir != "" {
+		_ = os.RemoveAll(m.streamCacheDir)
+		m.streamCacheDir = ""
+	}
+	m.streamState = StreamStateIdle
+	m.streamStatusMsg = ""
+	m.streamStats = nil
+	m.streamPlayerRan = false
+	m.streamPaused = false
+}
+
+func startStreamCmd(item TorrentItem) tea.Cmd {
+	return func() tea.Msg {
+		if _, err := exec.LookPath("rqbit"); err != nil {
+			return streamErrMsg("rqbit streaming engine is not installed. Run: pkg install rqbit")
+		}
+
+		cacheDir, err := os.MkdirTemp("", "torq-stream-*")
+		if err != nil {
+			cacheDir = filepath.Join(os.TempDir(), fmt.Sprintf("torq-stream-%d", time.Now().UnixNano()))
+			_ = os.MkdirAll(cacheDir, 0700)
+		}
+
+		rqCmd, err := startRqbitServer(cacheDir)
+		if err != nil {
+			_ = os.RemoveAll(cacheDir)
+			return streamErrMsg(fmt.Sprintf("Failed starting rqbit: %v", err))
+		}
+
+		// Add torrent to rqbit
+		addURL := fmt.Sprintf("http://127.0.0.1:%d/torrents", StreamPort)
+		client := &http.Client{Timeout: 90 * time.Second}
+		req, err := http.NewRequest("POST", addURL, strings.NewReader(item.Magnet))
+		if err != nil {
+			_ = rqCmd.Process.Kill()
+			_ = os.RemoveAll(cacheDir)
+			return streamErrMsg(fmt.Sprintf("Failed adding torrent: %v", err))
 		}
 		req.Header.Set("Content-Type", "text/plain")
 
 		resp, err := client.Do(req)
 		if err != nil {
-			postChan <- addPostResult{err: err}
-			return
+			_ = rqCmd.Process.Kill()
+			_ = os.RemoveAll(cacheDir)
+			return streamErrMsg(fmt.Sprintf("Swarm metadata timeout: %v", err))
 		}
 		defer resp.Body.Close()
 
@@ -1533,440 +1777,1070 @@ func addRqbitTorrent(magnetURI, title string, fd int) (int, int, string, int64, 
 				Length int64  `json:"length"`
 			} `json:"files"`
 		}
-
 		bodyBytes, _ := io.ReadAll(resp.Body)
 		_ = json.Unmarshal(bodyBytes, &addResp)
 
 		torrentID := addResp.ID
 		pauseRqbitTorrent(torrentID)
 
-		fList := addResp.Details.Files
-		if len(fList) == 0 {
-			fList = addResp.Files
+		rawFiles := addResp.Details.Files
+		if len(rawFiles) == 0 {
+			rawFiles = addResp.Files
 		}
 
-		postChan <- addPostResult{torrentID: torrentID, files: fList}
-	}()
-
-	var torrentID int
-	var initialFiles []struct {
-		Name   string `json:"name"`
-		Length int64  `json:"length"`
-	}
-
-	startTime := time.Now()
-	pollClient := &http.Client{Timeout: 1 * time.Second}
-	lastPoll := time.Time{}
-
-	for {
-		select {
-		case res := <-postChan:
-			if res.err != nil {
-				if ctx.Err() == context.Canceled {
-					return 0, 0, "", 0, fmt.Errorf("stream cancelled by user")
-				}
-				return 0, 0, "", 0, fmt.Errorf("swarm metadata timed out: %w", res.err)
-			}
-			torrentID = res.torrentID
-			initialFiles = res.files
-			goto MetadataLoop
-
-		default:
-			if hasKeyInput(fd, 100*time.Millisecond) {
-				k := readKey(fd)
-				if strings.ToLower(k) == "q" || k == "ESC" || k == "QUIT" {
-					cancel()
-					return 0, 0, "", 0, fmt.Errorf("stream cancelled by user")
-				}
-			}
-
-			// Concurrently check if rqbit has already registered the torrent
-			if time.Since(lastPoll) >= 500*time.Millisecond {
-				lastPoll = time.Now()
-				listResp, err := pollClient.Get(fmt.Sprintf("http://127.0.0.1:%d/torrents", StreamPort))
-				if err == nil && listResp.StatusCode == 200 {
-					var torrentsData struct {
-						Torrents []struct {
-							ID    int    `json:"id"`
-							Name  string `json:"name"`
-							Files []struct {
-								Name   string `json:"name"`
-								Length int64  `json:"length"`
-							} `json:"files"`
-						} `json:"torrents"`
-					}
-					if err := json.NewDecoder(listResp.Body).Decode(&torrentsData); err == nil {
-						listResp.Body.Close()
-						if len(torrentsData.Torrents) > 0 {
-							t := torrentsData.Torrents[0]
-							torrentID = t.ID
-							pauseRqbitTorrent(torrentID)
-							initialFiles = t.Files
-							cancel()
-							goto MetadataLoop
-						}
-					} else {
-						listResp.Body.Close()
-					}
-				} else if listResp != nil {
-					listResp.Body.Close()
-				}
-			}
-
-			elapsed := int(time.Since(startTime).Seconds())
-			if elapsed >= 90 {
-				cancel()
-				return 0, 0, "", 0, fmt.Errorf("swarm metadata resolution timed out (90s)")
-			}
-
-			spinIdx++
-			msg := fmt.Sprintf("Contacting tracker swarm... (%ds / 90s)", elapsed)
-			drawConnectingFrame(fd, title, msg, spinIdx)
-		}
-	}
-
-MetadataLoop:
-	extractCandidates := func(fList []struct {
-		Name   string `json:"name"`
-		Length int64  `json:"length"`
-	}) []StreamVideoFile {
-		var list []StreamVideoFile
-		for idx, f := range fList {
-			ext := strings.ToLower(filepath.Ext(f.Name))
-			if videoExts[ext] {
-				list = append(list, StreamVideoFile{Index: idx, Name: f.Name, Length: f.Length})
-			}
-		}
-		if len(list) == 0 {
-			for idx, f := range fList {
-				list = append(list, StreamVideoFile{Index: idx, Name: f.Name, Length: f.Length})
-			}
-		}
-		sort.Slice(list, func(i, j int) bool {
-			return list[i].Name < list[j].Name
-		})
-		return list
-	}
-
-	var candidateFiles []StreamVideoFile
-	if len(initialFiles) > 0 {
-		candidateFiles = extractCandidates(initialFiles)
-	}
-
-	if len(candidateFiles) == 0 {
-		pollClient := &http.Client{Timeout: 2 * time.Second}
-		metaStart := time.Now()
-		for time.Since(metaStart) < 35*time.Second {
-			if hasKeyInput(fd, 150*time.Millisecond) {
-				k := readKey(fd)
-				if strings.ToLower(k) == "q" || k == "ESC" || k == "QUIT" {
-					deleteRqbitTorrent(torrentID)
-					return 0, 0, "", 0, fmt.Errorf("stream cancelled by user")
-				}
-			}
-			spinIdx++
-			elapsedMeta := int(time.Since(metaStart).Seconds())
-			drawConnectingFrame(fd, title, fmt.Sprintf("Resolving video container & tracks... (%ds)", elapsedMeta), spinIdx)
-
-			getResp, err := pollClient.Get(fmt.Sprintf("http://127.0.0.1:%d/torrents/%d", StreamPort, torrentID))
-			if err == nil && getResp.StatusCode == 200 {
-				var detailResp struct {
-					Files []struct {
-						Name   string `json:"name"`
-						Length int64  `json:"length"`
-					} `json:"files"`
-					Details struct {
+		// If files not yet populated, poll for metadata
+		if len(rawFiles) == 0 {
+			pollClient := &http.Client{Timeout: 2 * time.Second}
+			startWait := time.Now()
+			for time.Since(startWait) < 30*time.Second {
+				time.Sleep(1 * time.Second)
+				getResp, err := pollClient.Get(fmt.Sprintf("http://127.0.0.1:%d/torrents/%d", StreamPort, torrentID))
+				if err == nil && getResp.StatusCode == 200 {
+					var detailResp struct {
 						Files []struct {
 							Name   string `json:"name"`
 							Length int64  `json:"length"`
 						} `json:"files"`
-					} `json:"details"`
-				}
-				_ = json.NewDecoder(getResp.Body).Decode(&detailResp)
-				getResp.Body.Close()
-
-				fList := detailResp.Files
-				if len(fList) == 0 {
-					fList = detailResp.Details.Files
-				}
-
-				if len(fList) > 0 {
-					candidateFiles = extractCandidates(fList)
-					if len(candidateFiles) > 0 {
+						Details struct {
+							Files []struct {
+								Name   string `json:"name"`
+								Length int64  `json:"length"`
+							} `json:"files"`
+						} `json:"details"`
+					}
+					_ = json.NewDecoder(getResp.Body).Decode(&detailResp)
+					getResp.Body.Close()
+					fList := detailResp.Files
+					if len(fList) == 0 {
+						fList = detailResp.Details.Files
+					}
+					if len(fList) > 0 {
+						rawFiles = fList
 						break
 					}
+				} else if getResp != nil {
+					getResp.Body.Close()
 				}
-			} else if getResp != nil {
-				getResp.Body.Close()
 			}
 		}
-	}
 
-	if len(candidateFiles) == 0 {
-		deleteRqbitTorrent(torrentID)
-		return 0, 0, "", 0, fmt.Errorf("swarm metadata timed out (could not read file list)")
-	}
-
-	var chosen StreamVideoFile
-	if len(candidateFiles) == 1 {
-		chosen = candidateFiles[0]
-	} else {
-		picked, ok := selectEpisodeInteractive(candidateFiles, fd)
-		if !ok {
+		if len(rawFiles) == 0 {
 			deleteRqbitTorrent(torrentID)
-			return 0, 0, "", 0, fmt.Errorf("stream cancelled by user")
+			_ = rqCmd.Process.Kill()
+			_ = os.RemoveAll(cacheDir)
+			return streamErrMsg("Swarm metadata resolution timed out (could not read file list).")
 		}
-		chosen = picked
+
+		// Filter video candidates
+		var candidates []StreamVideoFile
+		for idx, f := range rawFiles {
+			ext := strings.ToLower(filepath.Ext(f.Name))
+			if videoExts[ext] {
+				candidates = append(candidates, StreamVideoFile{Index: idx, Name: f.Name, Length: f.Length})
+			}
+		}
+		if len(candidates) == 0 {
+			for idx, f := range rawFiles {
+				candidates = append(candidates, StreamVideoFile{Index: idx, Name: f.Name, Length: f.Length})
+			}
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			return candidates[i].Name < candidates[j].Name
+		})
+
+		return streamFilesResolvedMsg{
+			item:      item,
+			torrentID: torrentID,
+			files:     candidates,
+			cacheDir:  cacheDir,
+			rqCmd:     rqCmd,
+		}
 	}
-
-	setRqbitOnlyFile(torrentID, chosen.Index)
-	resumeRqbitTorrent(torrentID)
-
-	return torrentID, chosen.Index, chosen.Name, chosen.Length, nil
 }
 
-func preBufferStream(torrentID int, fileSize int64, title, fileName, cleanName, streamURL string, fd int) bool {
-	minBuffer := int64(25 * 1024 * 1024)
-	if fileSize > 0 && fileSize < 100*1024*1024 {
-		minBuffer = fileSize * 15 / 100
-	} else if fileSize > 0 && minBuffer > fileSize/2 {
-		minBuffer = fileSize / 2
+func launchStreamFileCmd(item TorrentItem, torrentID int, chosen StreamVideoFile, cacheDir string, rqCmd *exec.Cmd) tea.Cmd {
+	return func() tea.Msg {
+		setRqbitOnlyFile(torrentID, chosen.Index)
+		resumeRqbitTorrent(torrentID)
+
+		cleanName := cleanURLFileName(chosen.Name)
+		gateway := startStreamGateway(torrentID, chosen.Index, cleanName)
+
+		streamURL := fmt.Sprintf("http://127.0.0.1:%d/stream/%s", StreamGatewayPort, cleanName)
+		lanIP := getOutboundIP()
+		lanURL := ""
+		if lanIP != "" {
+			lanURL = fmt.Sprintf("http://%s:%d/stream/%s", lanIP, StreamGatewayPort, cleanName)
+		}
+
+		go copyToClipboard(streamURL)
+		sendNotification("Torq Stream Ready", chosen.Name)
+
+		codec := detectCodec(item.Title + " " + chosen.Name)
+
+		return streamLiveReadyMsg{
+			item:       item,
+			torrentID:  torrentID,
+			fileIdx:    chosen.Index,
+			fileName:   chosen.Name,
+			cleanName:  cleanName,
+			fileSize:   chosen.Length,
+			codec:      codec,
+			streamURL:  streamURL,
+			lanURL:     lanURL,
+			cacheDir:   cacheDir,
+			rqCmd:      rqCmd,
+			gateway:    gateway,
+		}
 	}
+}
 
-	statsClient := &http.Client{Timeout: 2 * time.Second}
-	spinIdx := 0
+// ========== UPDATE & EVENT HANDLER ==========
 
-	for {
-		if hasKeyInput(fd, 250*time.Millisecond) {
-			k := readKey(fd)
-			switch strings.ToLower(k) {
-			case "q", "esc", "quit":
-				return false
-			case "p", "enter", "o":
-				return true
+func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmds []tea.Cmd
+
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.searchInput.Width = max(20, m.width-60)
+		return m, nil
+
+	case tea.KeyMsg:
+		// Universal Tab & Shift+Tab navigation (always active)
+		if msg.Type == tea.KeyTab || msg.String() == "tab" || msg.String() == "\t" {
+			m.searchInput.Blur()
+			m.showFilterInput = false
+			m.filterInput.Blur()
+			m.activeTab = (m.activeTab + 1) % 4
+			return m, nil
+		}
+		if msg.Type == tea.KeyShiftTab || msg.String() == "shift+tab" || msg.String() == "backtab" {
+			m.searchInput.Blur()
+			m.showFilterInput = false
+			m.filterInput.Blur()
+			m.activeTab--
+			if m.activeTab < 0 {
+				m.activeTab = 3
+			}
+			return m, nil
+		}
+
+		// Global keys
+		switch msg.String() {
+		case "ctrl+c":
+			m.cleanupStream()
+			return m, tea.Quit
+
+		case "q":
+			if m.showFilterInput {
+				m.showFilterInput = false
+				m.filterInput.Blur()
+				m.searchInput.Focus()
+				return m, nil
+			}
+			// If inside TabSearch input, ignore 'q' as quit
+			if m.activeTab == TabSearch && m.searchInput.Focused() {
+				break
+			}
+			if m.activeTab == TabStream && (m.streamState == StreamStateBuffering || m.streamState == StreamStatePlaying) {
+				m.cleanupStream()
+				m.statusMsg = "Stream stopped and temporary cache purged."
+				m.statusExpiry = time.Now().Add(3 * time.Second)
+				return m, nil
+			}
+			m.cleanupStream()
+			return m, tea.Quit
+
+		case "1", "2", "3", "4":
+			if !m.searchInput.Focused() && !m.showFilterInput {
+				n, _ := strconv.Atoi(msg.String())
+				m.activeTab = tabID(n - 1)
+				return m, nil
 			}
 		}
 
-		spinIdx++
+		// Tab-specific keybindings
+		switch m.activeTab {
+		case TabSearch:
+			if m.showFilterInput {
+				switch msg.String() {
+				case "enter":
+					m.searchFilter = m.filterInput.Value()
+					m.showFilterInput = false
+					m.filterInput.Blur()
+					m.applyFilters()
+					return m, nil
+				case "esc":
+					m.showFilterInput = false
+					m.filterInput.Blur()
+					return m, nil
+				default:
+					var cmd tea.Cmd
+					m.filterInput, cmd = m.filterInput.Update(msg)
+					cmds = append(cmds, cmd)
+					return m, tea.Batch(cmds...)
+				}
+			}
 
-		resp, err := statsClient.Get(fmt.Sprintf("http://127.0.0.1:%d/torrents/%d/stats/v1", StreamPort, torrentID))
-		var stats RqbitStreamStats
-		if err == nil && resp.StatusCode == 200 {
-			_ = json.NewDecoder(resp.Body).Decode(&stats)
-			resp.Body.Close()
-		} else if resp != nil {
-			resp.Body.Close()
+			if m.searchInput.Focused() {
+				switch msg.String() {
+				case "enter":
+					q := strings.TrimSpace(m.searchInput.Value())
+					if q != "" {
+						m.loading = true
+						m.results = nil
+						m.filtered = nil
+						m.cursor = 0
+						return m, func() tea.Msg {
+							res := performSearch(q, m.sourceFlag)
+							return searchFinishedMsg(res)
+						}
+					}
+					return m, nil
+				case "esc":
+					m.searchInput.Blur()
+					return m, nil
+				case "down":
+					if len(m.filtered) > 0 {
+						m.searchInput.Blur()
+						m.cursor = 0
+						return m, nil
+					}
+				default:
+					var cmd tea.Cmd
+					m.searchInput, cmd = m.searchInput.Update(msg)
+					cmds = append(cmds, cmd)
+					return m, tea.Batch(cmds...)
+				}
+			}
+
+			switch msg.String() {
+			case "up", "k":
+				if m.cursor > 0 {
+					m.cursor--
+					if m.cursor < m.scrollOffset {
+						m.scrollOffset = m.cursor
+					}
+				}
+			case "down", "j":
+				if m.cursor < len(m.filtered)-1 {
+					m.cursor++
+					itemsPerPage := getItemsPerPage(m.height, m.showFilterInput)
+					if m.cursor >= m.scrollOffset+itemsPerPage {
+						m.scrollOffset = m.cursor - itemsPerPage + 1
+					}
+				}
+			case "pgdown", "pagedown", "page_down", "right":
+				itemsPerPage := getItemsPerPage(m.height, m.showFilterInput)
+				m.cursor += itemsPerPage
+				if m.cursor >= len(m.filtered) {
+					m.cursor = len(m.filtered) - 1
+				}
+				if m.cursor >= m.scrollOffset+itemsPerPage {
+					m.scrollOffset = m.cursor - itemsPerPage + 1
+				}
+			case "pgup", "pageup", "page_up", "left":
+				itemsPerPage := getItemsPerPage(m.height, m.showFilterInput)
+				m.cursor -= itemsPerPage
+				if m.cursor < 0 {
+					m.cursor = 0
+				}
+				if m.cursor < m.scrollOffset {
+					m.scrollOffset = m.cursor
+				}
+			case "home":
+				m.cursor = 0
+				m.scrollOffset = 0
+			case "end":
+				if len(m.filtered) > 0 {
+					m.cursor = len(m.filtered) - 1
+					itemsPerPage := getItemsPerPage(m.height, m.showFilterInput)
+					if m.cursor >= itemsPerPage {
+						m.scrollOffset = m.cursor - itemsPerPage + 1
+					}
+				}
+			case "/":
+				m.showFilterInput = true
+				m.filterInput.Focus()
+				m.searchInput.Blur()
+				return m, textinput.Blink
+			case "i", "I":
+				m.searchInput.Focus()
+				return m, textinput.Blink
+			case "t":
+				m.tierIdx = (m.tierIdx + 1) % (len(qualityOrder) + 1)
+				m.applyFilters()
+			case "s":
+				m.sourceIdx = (m.sourceIdx + 1) % 5
+				m.applyFilters()
+			case "enter", "d":
+				if len(m.filtered) > 0 {
+					item := m.filtered[m.cursor]
+					dest := getDownloadsDir()
+					hasSpace, freeB := checkDiskSpace(dest, item.RawSize)
+					if !hasSpace {
+						m.statusMsg = fmt.Sprintf("⚠️ Low disk space! Need %s, only %s free.", item.Size, formatBytes(freeB))
+						m.statusExpiry = time.Now().Add(4 * time.Second)
+						return m, nil
+					}
+					ensureAriaDaemon(dest)
+					_, err := addMagnet(item.Magnet, dest)
+					if err == nil {
+						sendNotification("Torq Download Started", item.Title)
+						m.statusMsg = fmt.Sprintf("✔ Queued: %s", truncate(item.Title, 40))
+						m.statusExpiry = time.Now().Add(3 * time.Second)
+						m.activeTab = TabDownloads
+					} else {
+						m.statusMsg = fmt.Sprintf("✖ Failed: %v", err)
+						m.statusExpiry = time.Now().Add(3 * time.Second)
+					}
+				}
+			case "p":
+				if len(m.filtered) > 0 {
+					item := m.filtered[m.cursor]
+					m.cleanupStream()
+					m.streamState = StreamStateConnecting
+					m.streamItem = item
+					m.streamStatusMsg = "Initializing rqbit & discovering tracker swarm..."
+					m.activeTab = TabStream
+					return m, startStreamCmd(item)
+				}
+			case "c", "m":
+				if len(m.filtered) > 0 {
+					item := m.filtered[m.cursor]
+					if copyToClipboard(item.Magnet) {
+						m.statusMsg = "✔ Magnet copied to clipboard!"
+					} else {
+						m.statusMsg = fmt.Sprintf("Magnet: %s...", truncate(item.Magnet, 35))
+					}
+					m.statusExpiry = time.Now().Add(3 * time.Second)
+				}
+			}
+
+		case TabDownloads:
+			switch msg.String() {
+			case "up", "k":
+				if m.dlCursor > 0 {
+					m.dlCursor--
+				}
+			case "down", "j":
+				if m.dlCursor < len(m.tasks)-1 {
+					m.dlCursor++
+				}
+			case "x", "c":
+				if len(m.tasks) > 0 && m.dlCursor < len(m.tasks) {
+					gid := m.tasks[m.dlCursor].GID
+					_, _ = ariaRPC("aria2.remove", []interface{}{gid})
+					_, _ = ariaRPC("aria2.purgeDownloadResult", nil)
+					m.statusMsg = "Download cancelled."
+					m.statusExpiry = time.Now().Add(2 * time.Second)
+				}
+			case "p", " ":
+				if len(m.tasks) > 0 && m.dlCursor < len(m.tasks) {
+					t := m.tasks[m.dlCursor]
+					if t.Status == "paused" {
+						_, _ = ariaRPC("aria2.unpause", []interface{}{t.GID})
+						m.statusMsg = "Download resumed."
+					} else {
+						_, _ = ariaRPC("aria2.pause", []interface{}{t.GID})
+						m.statusMsg = "Download paused."
+					}
+					m.statusExpiry = time.Now().Add(2 * time.Second)
+				}
+			case "o":
+				openPath(getDownloadsDir())
+				m.statusMsg = "Opening download directory..."
+				m.statusExpiry = time.Now().Add(2 * time.Second)
+			}
+
+		case TabStream:
+			switch m.streamState {
+			case StreamStateSelectingEpisode:
+				switch msg.String() {
+				case "up", "k":
+					if m.streamFileCur > 0 {
+						m.streamFileCur--
+					}
+				case "down", "j":
+					if m.streamFileCur < len(m.streamFiles)-1 {
+						m.streamFileCur++
+					}
+				case "enter":
+					chosen := m.streamFiles[m.streamFileCur]
+					m.streamChosen = chosen
+					m.streamState = StreamStateBuffering
+					m.streamStatusMsg = fmt.Sprintf("Selected: %s. Setting up stream gateway...", chosen.Name)
+					return m, launchStreamFileCmd(m.streamItem, m.streamTorrentID, chosen, m.streamCacheDir, m.streamCmd)
+				case "esc", "x":
+					m.cleanupStream()
+					m.statusMsg = "Stream selection cancelled."
+					m.statusExpiry = time.Now().Add(2 * time.Second)
+				}
+			case StreamStateBuffering, StreamStatePlaying:
+				switch msg.String() {
+				case "o":
+					if m.streamURL != "" {
+						openVideoPlayer(m.streamURL)
+						m.statusMsg = "Re-sent player intent for Rex Player / Video Player."
+						m.statusExpiry = time.Now().Add(3 * time.Second)
+					}
+				case "c":
+					if m.streamURL != "" {
+						if copyToClipboard(m.streamURL) {
+							m.statusMsg = "✔ Stream URL copied to clipboard!"
+						} else {
+							m.statusMsg = fmt.Sprintf("URL: %s", m.streamURL)
+						}
+						m.statusExpiry = time.Now().Add(3 * time.Second)
+					}
+				case "p", " ":
+					if m.streamPaused {
+						resumeRqbitTorrent(m.streamTorrentID)
+						m.streamPaused = false
+						m.statusMsg = "Stream resumed."
+					} else {
+						pauseRqbitTorrent(m.streamTorrentID)
+						m.streamPaused = true
+						m.statusMsg = "Stream paused."
+					}
+					m.statusExpiry = time.Now().Add(2 * time.Second)
+				case "x":
+					m.cleanupStream()
+					m.statusMsg = "Stream stopped and temporary cache purged."
+					m.statusExpiry = time.Now().Add(3 * time.Second)
+				}
+			}
+
+		case TabSettings:
+			switch msg.String() {
+			case "l":
+				if m.config.MaxDownloadLimit == "0" {
+					m.config.MaxDownloadLimit = "2M"
+				} else {
+					m.config.MaxDownloadLimit = "0"
+				}
+				_ = saveTorqConfig(m.config)
+				ensureAriaDaemon(getDownloadsDir())
+				m.statusMsg = fmt.Sprintf("Download cap toggled: %s", m.config.MaxDownloadLimit)
+				m.statusExpiry = time.Now().Add(2 * time.Second)
+			}
 		}
 
-		var buffered int64 = 0
-		speedDown := "0.00 MiB/s"
-		livePeers := 0
-		if stats.Live != nil {
-			buffered = stats.Live.Snapshot.DownloadedBytes
-			speedDown = stats.Live.DownloadSpeed.HumanReadable
-			livePeers = stats.Live.Snapshot.PeerStats.Live
+	case searchFinishedMsg:
+		m.loading = false
+		m.results = []TorrentItem(msg)
+		for i := range m.results {
+			if m.results[i].Codec == "" {
+				m.results[i].Codec = detectCodec(m.results[i].Title)
+			}
 		}
-		if buffered == 0 && stats.ProgressBytes > 0 {
-			buffered = stats.ProgressBytes
+		m.applyFilters()
+		m.searchInput.Blur()
+		if len(m.results) == 0 {
+			m.statusMsg = "No results found"
+			m.statusExpiry = time.Now().Add(3 * time.Second)
+		}
+		return m, nil
+
+	case tasksUpdateMsg:
+		m.tasks = []AriaTask(msg)
+		if m.dlCursor >= len(m.tasks) {
+			m.dlCursor = len(m.tasks) - 1
+		}
+		if m.dlCursor < 0 {
+			m.dlCursor = 0
+		}
+		cmds = append(cmds, m.pollTasks())
+		return m, tea.Batch(cmds...)
+
+	case streamConnectingStatusMsg:
+		m.streamStatusMsg = string(msg)
+		return m, nil
+
+	case streamFilesResolvedMsg:
+		m.streamItem = msg.item
+		m.streamTorrentID = msg.torrentID
+		m.streamFiles = msg.files
+		m.streamCacheDir = msg.cacheDir
+		m.streamCmd = msg.rqCmd
+
+		if len(msg.files) == 1 {
+			chosen := msg.files[0]
+			m.streamChosen = chosen
+			m.streamState = StreamStateBuffering
+			m.streamStatusMsg = "Single video file isolated. Starting video gateway..."
+			return m, launchStreamFileCmd(msg.item, msg.torrentID, chosen, msg.cacheDir, msg.rqCmd)
 		}
 
-		if buffered >= minBuffer {
-			return true
-		}
+		m.streamState = StreamStateSelectingEpisode
+		m.streamFileCur = 0
+		m.streamStatusMsg = fmt.Sprintf("Multi-file release (%d videos). Choose an episode:", len(msg.files))
+		return m, nil
 
-		pct := float64(buffered) / float64(minBuffer) * 100.0
-		if pct > 100 {
-			pct = 100
-		}
+	case streamLiveReadyMsg:
+		m.streamItem = msg.item
+		m.streamTorrentID = msg.torrentID
+		m.streamChosen = StreamVideoFile{Index: msg.fileIdx, Name: msg.fileName, Length: msg.fileSize}
+		m.streamCleanName = msg.cleanName
+		m.streamCodec = msg.codec
+		m.streamURL = msg.streamURL
+		m.streamLanURL = msg.lanURL
+		m.streamCacheDir = msg.cacheDir
+		m.streamCmd = msg.rqCmd
+		m.streamGateway = msg.gateway
+		m.streamState = StreamStateBuffering
+		m.streamPlayerRan = false
 
-		cols, lines := getTerminalSize(fd)
-		divLen := cols - 4
-		if divLen < 40 {
-			divLen = 40
-		}
+		openVideoPlayer(msg.streamURL)
+		m.streamPlayerRan = true
+		m.streamState = StreamStatePlaying
+		m.statusMsg = "Player launched! Streaming live directly from tracker swarm."
+		m.statusExpiry = time.Now().Add(4 * time.Second)
 
-		barWidth := cols - 32
-		if barWidth < 12 {
-			barWidth = 12
-		}
-		if barWidth > 35 {
-			barWidth = 35
-		}
-		filled := int(float64(barWidth) * pct / 100.0)
-		empty := barWidth - filled
+		return m, m.pollStreamStats()
 
-		var frame []string
-		hdr := fmt.Sprintf("%s%s⚡ TORQ STREAM | STALL-FREE PRE-BUFFER%s", Bold, Cyan, Reset)
-		frame = append(frame, "\r"+hdr+ClearLine)
-		frame = append(frame, "\r"+Dim+strings.Repeat("━", divLen)+Reset+ClearLine)
-		frame = append(frame, "\r"+ClearLine)
-		frame = append(frame, "\r"+fmt.Sprintf(" %sPre-buffering initial window for stall-free playback...%s", Bold, Reset)+ClearLine)
-		dispFile := fileName
-		if len(dispFile) > cols-12 {
-			dispFile = dispFile[:cols-15] + "..."
+	case streamStatsTickMsg:
+		if msg != nil {
+			m.streamStats = msg
 		}
-		frame = append(frame, "\r"+fmt.Sprintf(" File: %s%s%s", Yellow, dispFile, Reset)+ClearLine)
-		frame = append(frame, "\r"+ClearLine)
-
-		fillStr := fmt.Sprintf("%s%s%s%s", Bold, Green, strings.Repeat("█", filled), Reset)
-		emptyStr := fmt.Sprintf("%s%s%s", Dim, strings.Repeat("░", empty), Reset)
-		frame = append(frame, "\r"+fmt.Sprintf(" Buffer: [%s%s] %s%5.1f%%%s (%s / %s)", fillStr, emptyStr, Bold, pct, Reset, formatBytes(buffered), formatBytes(minBuffer))+ClearLine)
-		frame = append(frame, "\r"+fmt.Sprintf(" Rate:   %s▼ %s%s  |  Swarm: %s%d peers%s", Green, speedDown, Reset, Yellow, livePeers, Reset)+ClearLine)
-		frame = append(frame, "\r"+ClearLine)
-		frame = append(frame, "\r"+fmt.Sprintf(" %sℹ Rex Player will auto-open once buffer reaches 100%%%s", Dim, Reset)+ClearLine)
-		frame = append(frame, "\r"+fmt.Sprintf(" %s[Enter / p]%s Force-play now   %s[q]%s Cancel", Bold, Reset, Bold, Reset)+ClearLine)
-
-		for len(frame) < lines-2 {
-			frame = append(frame, "\r"+ClearLine)
+		if m.streamState == StreamStateBuffering || m.streamState == StreamStatePlaying {
+			return m, m.pollStreamStats()
 		}
+		return m, nil
 
-		fmt.Print(MoveTop + strings.Join(frame, "\r\n") + "\r")
+	case streamErrMsg:
+		m.streamState = StreamStateError
+		m.streamError = string(msg)
+		m.cleanupStream()
+		return m, nil
+
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+		cmds = append(cmds, cmd)
+		return m, tea.Batch(cmds...)
 	}
+
+	return m, tea.Batch(cmds...)
 }
 
-func streamDashboard(item TorrentItem) {
-	fd := int(os.Stdin.Fd())
+// ========== VIEWS & RENDERING ==========
 
-	var oldState *term.State
-	if term.IsTerminal(fd) {
-		oldState, _ = term.MakeRaw(fd)
+func (m model) View() string {
+	if m.width == 0 {
+		return "Loading torq TUI..."
 	}
-	defer func() {
-		if oldState != nil {
-			_ = term.Restore(fd, oldState)
+
+	// 1. Navigation Header
+	var tabs []string
+	for i, t := range m.tabs {
+		if tabID(i) == m.activeTab {
+			tabs = append(tabs, styleTabActive.Render(t))
+		} else {
+			tabs = append(tabs, styleTabInactive.Render(t))
 		}
-	}()
+	}
+	header := lipgloss.JoinHorizontal(lipgloss.Top, tabs...)
+	header = styleHeader.Width(m.width).Render(header + strings.Repeat(" ", max(0, m.width-lipgloss.Width(header)-2)))
 
-	fmt.Print("\033[?25l" + ClearScrn)
+	// 2. Status Bar
+	statusBar := m.renderStatusBar()
 
-	if _, err := exec.LookPath("rqbit"); err != nil {
-		fmt.Printf("\r\n%s[!] 'rqbit' streaming engine is not installed.%s\r\nPlease install it using: pkg install rqbit\r\n", Red, Reset)
-		fmt.Printf("\r\n%sPress any key to return...%s", Dim, Reset)
-		_ = readKey(fd)
-		return
+	// 3. Tab Body
+	var content string
+	switch m.activeTab {
+	case TabSearch:
+		content = m.viewSearch()
+	case TabDownloads:
+		content = m.viewDownloads()
+	case TabStream:
+		content = m.viewStream()
+	case TabSettings:
+		content = m.viewSettings()
 	}
 
-	drawConnectingFrame(fd, item.Title, "Preparing ephemeral stream cache...", 0)
-
-	cacheDir, err := os.MkdirTemp("", "torq-stream-*")
-	if err != nil {
-		cacheDir = filepath.Join(os.TempDir(), fmt.Sprintf("torq-stream-%d", time.Now().UnixNano()))
-		_ = os.MkdirAll(cacheDir, 0700)
+	headerH := lipgloss.Height(header)
+	statusH := lipgloss.Height(statusBar)
+	mainHeight := m.height - headerH - statusH
+	if mainHeight < 5 {
+		mainHeight = 5
 	}
-	defer func() {
-		_ = os.RemoveAll(cacheDir)
-	}()
-
-	rqCmd, err := startRqbitServer(cacheDir, item.Title, fd)
-	if err != nil {
-		fmt.Printf("\r\n%s%s✖ Failed to start stream engine: %v%s\r\n", Bold, Red, err, Reset)
-		fmt.Printf("\r\n%sPress any key to return...%s", Dim, Reset)
-		_ = readKey(fd)
-		return
-	}
-	defer func() {
-		if rqCmd != nil && rqCmd.Process != nil {
-			_ = rqCmd.Process.Kill()
-			_ = rqCmd.Wait()
-		}
-		_ = exec.Command("pkill", "-9", "rqbit").Run()
-	}()
-
-	torrentID, bestFileIdx, fileName, fileSize, err := addRqbitTorrent(item.Magnet, item.Title, fd)
-	if err != nil {
-		if rqCmd != nil && rqCmd.Process != nil {
-			_ = rqCmd.Process.Kill()
-			_ = rqCmd.Wait()
-		}
-		_ = exec.Command("pkill", "-9", "rqbit").Run()
-		_ = os.RemoveAll(cacheDir)
-
-		if strings.Contains(strings.ToLower(err.Error()), "cancelled") {
-			return
-		}
-
-		fmt.Print(ClearScrn + MoveTop)
-		cols, _ := getTerminalSize(fd)
-		divLen := cols - 4
-		if divLen < 40 {
-			divLen = 40
-		}
-		fmt.Printf("\r\n%s%s⚡ TORQ STREAM NOTICE%s\r\n", Bold, Yellow, Reset)
-		fmt.Printf("%s%s%s\r\n", Dim, strings.Repeat("━", divLen), Reset)
-		fmt.Printf(" %s✖ %v%s\r\n\r\n", Red, err, Reset)
-		fmt.Printf(" %s💡 Swarm metadata could not be resolved.%s\r\n", Yellow, Reset)
-		fmt.Printf("   Try choosing a release with more active seeders, or\r\n")
-		fmt.Printf("   use [Enter] to download via aria2c.\r\n\r\n")
-		fmt.Printf("%s%s%s\r\n", Dim, strings.Repeat("━", divLen), Reset)
-		fmt.Printf(" %sPress any key to return to search...%s", Dim, Reset)
-		_ = readKey(fd)
-		return
+	// Defensive line-clamp to ensure content matches mainHeight exactly
+	cLines := strings.Split(content, "\n")
+	if len(cLines) > mainHeight {
+		content = strings.Join(cLines[:mainHeight], "\n")
+	} else if len(cLines) < mainHeight {
+		content = content + strings.Repeat("\n", mainHeight-len(cLines))
 	}
 
-	defer func() {
-		deleteRqbitTorrent(torrentID)
-	}()
-
-	cleanName := cleanURLFileName(fileName)
-	gateway := startStreamGateway(torrentID, bestFileIdx, cleanName)
-	defer func() {
-		_ = gateway.Close()
-	}()
-
-	streamURL := fmt.Sprintf("http://127.0.0.1:%d/stream/%s", StreamGatewayPort, cleanName)
-	lanIP := getOutboundIP()
-	lanURL := ""
-	if lanIP != "" {
-		lanURL = fmt.Sprintf("http://%s:%d/stream/%s", lanIP, StreamGatewayPort, cleanName)
+	fullView := lipgloss.JoinVertical(lipgloss.Left, header, content, statusBar)
+	vLines := strings.Split(fullView, "\n")
+	if len(vLines) > m.height {
+		return strings.Join(vLines[:m.height], "\n")
 	}
-
-	go copyToClipboard(streamURL)
-
-	if ok := preBufferStream(torrentID, fileSize, item.Title, fileName, cleanName, streamURL, fd); !ok {
-		return
-	}
-
-	openVideoPlayer(streamURL)
-
-	codec := detectCodec(item.Title + " " + fileName)
-	runStreamLoop(torrentID, item.Title, fileName, cleanName, codec, fileSize, streamURL, lanURL, cacheDir, fd)
+	return fullView
 }
 
-func runStreamLoop(torrentID int, title, fileName, cleanName, codec string, fileSize int64, streamURL, lanURL, cacheDir string, fd int) {
-	statusMsg := "Player intent launched! Tap play in Rex Player."
-	statsClient := &http.Client{Timeout: 2 * time.Second}
+func (m model) renderStatusBar() string {
+	var hints string
+	switch m.activeTab {
+	case TabSearch:
+		if m.searchInput.Focused() {
+			hints = "[Enter] Search  [Esc] Unfocus  [Tab] Switch Tab  [Ctrl+C] Quit"
+		} else if m.showFilterInput {
+			hints = "[Enter] Apply Filter  [Esc] Cancel"
+		} else {
+			hints = "[▲/▼] Move │ [PgUp/Dn] Page │ [Enter] DL │ [p] Stream │ [/] Filter │ [t] Tier │ [s] Src │ [c] Mag │ [i] Search │ [Tab] Switch"
+		}
+	case TabDownloads:
+		hints = "[▲/▼] Navigate │ [p/Space] Pause/Resume │ [c/x] Cancel │ [o] Open Dir │ [Tab] Switch Tab"
+	case TabStream:
+		if m.streamState == StreamStateSelectingEpisode {
+			hints = "[▲/▼] Select Episode │ [Enter] Stream Video │ [x] Cancel"
+		} else if m.streamState == StreamStateBuffering || m.streamState == StreamStatePlaying {
+			hints = "[o] Re-open Player Intent │ [c] Copy Stream URL │ [p/Space] Pause/Resume │ [x/q] Stop Stream & Clean │ [Tab] Switch Tab"
+		} else {
+			hints = "[1] Go to Search & press [p] on any torrent to stream │ [Tab] Switch Tab"
+		}
+	case TabSettings:
+		hints = "[l] Toggle 2M Cap │ torq limit <speed> │ [Tab] Switch Tab │ [q] Quit"
+	}
 
-	for {
-		statsURL := fmt.Sprintf("http://127.0.0.1:%d/torrents/%d/stats/v1", StreamPort, torrentID)
-		resp, err := statsClient.Get(statsURL)
+	if m.statusMsg != "" && time.Now().Before(m.statusExpiry) {
+		hints = styleGreen.Render(m.statusMsg) + " │ " + hints
+	}
+	return styleStatusBar.Width(m.width).Render(hints)
+}
 
-		var stats RqbitStreamStats
-		if err == nil && resp.StatusCode == 200 {
-			_ = json.NewDecoder(resp.Body).Decode(&stats)
-			resp.Body.Close()
-		} else if resp != nil {
-			resp.Body.Close()
+func (m model) viewSearch() string {
+	// Search bar row
+	var searchRow string
+	if m.searchInput.Focused() {
+		searchRow = lipgloss.JoinHorizontal(lipgloss.Center,
+			styleAccent.Render("  "),
+			m.searchInput.View(),
+		)
+	} else {
+		q := m.searchInput.Value()
+		if q == "" {
+			q = "Press [i] to search"
+		}
+		searchRow = styleDim.Render(fmt.Sprintf("  Search: %s", q))
+	}
+
+	// Filter bar row
+	tierFilters := append([]string{"ALL"}, qualityOrder...)
+	sourceFilters := []string{"ALL", "TPB", "YTS", "Nyaa", "Tosho"}
+	tierLabel := tierFilters[m.tierIdx]
+	srcLabel := sourceFilters[m.sourceIdx]
+
+	dispTier := "ALL"
+	if tierLabel != "ALL" {
+		dispTier = qualityShort[tierLabel]
+	}
+
+	topH := 2
+	if m.showFilterInput {
+		topH = 3
+	}
+
+	mainHeight := m.height - 3
+	paneHeight := mainHeight - topH
+	if paneHeight < 8 {
+		paneHeight = 8
+	}
+	usableLines := paneHeight - 2
+
+	itemsPerPage := max(3, (usableLines-1)/2)
+	totalPages := 1
+	if len(m.filtered) > 0 {
+		totalPages = (len(m.filtered) + itemsPerPage - 1) / itemsPerPage
+	}
+	currentPage := 1
+	if itemsPerPage > 0 {
+		currentPage = (m.cursor / itemsPerPage) + 1
+	}
+	if currentPage > totalPages {
+		currentPage = totalPages
+	}
+
+	pageInfo := ""
+	if len(m.filtered) > 0 {
+		pageInfo = fmt.Sprintf(" │ %s %s",
+			styleDim.Render("Page:"),
+			lipgloss.NewStyle().Foreground(tokyoCyan).Bold(true).Render(fmt.Sprintf("%d/%d (#%d of %d)", currentPage, totalPages, m.cursor+1, len(m.filtered))),
+		)
+	}
+
+	filterBar := fmt.Sprintf("%s %s │ %s %s │ %s %s │ %s %d%s",
+		styleDim.Render("Tier:"),
+		lipgloss.NewStyle().Foreground(tokyoYellow).Bold(true).Render(dispTier),
+		styleDim.Render("Source:"),
+		styleBadgeSource.Render(srcLabel),
+		styleDim.Render("Filter:"),
+		styleDim.Render(func() string {
+			if m.searchFilter == "" {
+				return "—"
+			}
+			return m.searchFilter
+		}()),
+		styleGreen.Render("◍"),
+		len(m.filtered),
+		pageInfo,
+	)
+
+	if m.loading {
+		loadingView := stylePane.Copy().Width(m.width-4).Height(paneHeight).Align(lipgloss.Center, lipgloss.Center).Render(
+			lipgloss.JoinVertical(lipgloss.Center,
+				fmt.Sprintf("  %s Searching multi-trackers for '%s'...", m.spinner.View(), m.searchInput.Value()),
+				"",
+				styleDim.Render("◍ ThePirateBay • YTS • Nyaa • AnimeTosho"),
+			),
+		)
+		return lipgloss.JoinVertical(lipgloss.Left, searchRow, filterBar, loadingView)
+	}
+
+	if len(m.results) == 0 && !m.loading {
+		emptyView := stylePane.Width(m.width-4).Height(paneHeight).Align(lipgloss.Center, lipgloss.Center).Render(
+			lipgloss.JoinVertical(lipgloss.Center,
+				styleTitle.Render("No torrents found yet"),
+				"",
+				styleDim.Render("Press [i] and type your media query to search"),
+				styleDim.Render("Examples: Frieren • Interstellar 1080p • One Piece • Doraemon"),
+			),
+		)
+		return lipgloss.JoinVertical(lipgloss.Left, searchRow, filterBar, emptyView)
+	}
+
+	// Split pane: Left list 60%, Right inspector 40%
+	leftWidth := int(float64(m.width) * 0.60)
+	if leftWidth < 38 {
+		leftWidth = 38
+	}
+	rightWidth := m.width - leftWidth - 4
+	if rightWidth < 22 {
+		rightWidth = 22
+		leftWidth = m.width - rightWidth - 4
+	}
+
+	start := m.scrollOffset
+	end := start + itemsPerPage
+	if end > len(m.filtered) {
+		end = len(m.filtered)
+	}
+
+	var leftLines []string
+	innerW := leftWidth - 4 // border 2 + padding 2
+
+	for idx := start; idx < end; idx++ {
+		it := m.filtered[idx]
+		isSelected := idx == m.cursor
+
+		srcBadge := styleBadgeSource.Render(func() string {
+			switch it.Source {
+			case "ThePirateBay":
+				return "TPB"
+			case "AnimeTosho":
+				return "TOSH"
+			default:
+				return truncate(strings.ToUpper(it.Source), 4)
+			}
+		}())
+
+		seedStyle := styleBadgeSeedersLow
+		if it.Seeders >= 30 {
+			seedStyle = styleBadgeSeedersHigh
+		} else if it.Seeders >= 8 {
+			seedStyle = styleBadgeSeedersMid
+		}
+		seedBadge := seedStyle.Render(fmt.Sprintf("▲%d", it.Seeders))
+		qShort := qualityShort[it.Tier]
+		if qShort == "" {
+			qShort = "HD"
+		}
+		qTag := truncate(qShort, 7)
+
+		// Calculate available width for title strictly to prevent line-wrapping:
+		maxTitle := innerW - 30
+		if maxTitle < 8 {
+			maxTitle = 8
+		}
+		titleDisp := truncateRunes(it.Title, maxTitle)
+
+		var line1 string
+		var line2 string
+
+		if isSelected {
+			arrow := lipgloss.NewStyle().Foreground(tokyoCyan).Bold(true).Render("▶")
+			num := lipgloss.NewStyle().Foreground(tokyoCyan).Bold(true).Render(fmt.Sprintf("%2d.", idx+1))
+			qualityBadge := lipgloss.NewStyle().Background(tokyoYellow).Foreground(tokyoBgDark).Bold(true).Padding(0, 1).Render(qTag)
+			titleStyled := lipgloss.NewStyle().
+				Background(lipgloss.Color("#2d4fa6")).
+				Foreground(lipgloss.Color("#ffffff")).
+				Bold(true).
+				Render(" " + titleDisp + " ")
+
+			line1 = fmt.Sprintf("%s %s %s %s %s %s", arrow, num, srcBadge, seedBadge, qualityBadge, titleStyled)
+
+			// Line 2 illuminated when selected
+			barInd := lipgloss.NewStyle().Foreground(tokyoCyan).Bold(true).Render("│")
+			sizeVal := lipgloss.NewStyle().Foreground(tokyoGreen).Bold(true).Render(it.Size)
+			codecVal := lipgloss.NewStyle().Foreground(tokyoYellow).Bold(true).Render(getCodecBadge(it.Codec))
+			catVal := lipgloss.NewStyle().Foreground(tokyoFg).Render(truncate(it.Category, 14))
+			line2 = fmt.Sprintf("   %s %s %s • %s • %s", barInd, styleDim.Render("Size:"), sizeVal, codecVal, catVal)
+		} else {
+			arrow := " "
+			num := styleDim.Render(fmt.Sprintf("%2d.", idx+1))
+			qualityBadge := lipgloss.NewStyle().Foreground(tokyoBorder).Render(" " + qTag + " ")
+			titleStyled := styleTitle.Render(titleDisp)
+
+			line1 = fmt.Sprintf("%s %s %s %s %s %s", arrow, num, srcBadge, seedBadge, qualityBadge, titleStyled)
+			line2 = styleDim.Render(fmt.Sprintf("     Size: %s • %s • %s", it.Size, it.Codec, truncate(it.Category, 14)))
 		}
 
+		leftLines = append(leftLines, line1, line2)
+	}
+
+	// Scroll indicator or status line
+	if end < len(m.filtered) {
+		leftLines = append(leftLines, styleDim.Render(fmt.Sprintf("  ▼ %d more below (PgDn)...", len(m.filtered)-end)))
+	} else if start > 0 {
+		leftLines = append(leftLines, styleDim.Render("  ▲ end of list (PgUp)"))
+	} else {
+		leftLines = append(leftLines, "")
+	}
+
+	// Pad or clamp leftLines so it is EXACTLY usableLines
+	for len(leftLines) < usableLines {
+		leftLines = append(leftLines, "")
+	}
+	if len(leftLines) > usableLines {
+		leftLines = leftLines[:usableLines]
+	}
+
+	leftContent := strings.Join(leftLines, "\n")
+	leftPane := stylePaneFocused.Copy().Width(leftWidth).Height(paneHeight).Render(leftContent)
+
+	// Right pane: Inspector preview card
+	var rightPane string
+	if len(m.filtered) > 0 && m.cursor < len(m.filtered) {
+		it := m.filtered[m.cursor]
+		healthText, healthStyle := getHealthBadge(it.Seeders)
+
+		hash := ""
+		if idx := strings.Index(it.Magnet, "btih:"); idx != -1 {
+			h := it.Magnet[idx+5:]
+			if amp := strings.Index(h, "&"); amp != -1 {
+				h = h[:amp]
+			}
+			if len(h) > 12 {
+				hash = h[:12] + "…" + h[len(h)-4:]
+			} else {
+				hash = h
+			}
+		}
+
+		episodeHint := "Single release"
+		if strings.Contains(strings.ToLower(it.Title), "s0") || strings.Contains(strings.ToLower(it.Title), "season") || strings.Contains(strings.ToLower(it.Title), "batch") {
+			episodeHint = "Season/Batch pack"
+		}
+
+		div := styleDim.Render(strings.Repeat("─", max(8, rightWidth-4)))
+		var rightLines []string
+		rightLines = append(rightLines,
+			styleTitle.Copy().Foreground(tokyoCyan).Render("◍ Inspector Preview"),
+			div,
+			fmt.Sprintf("%s %s", styleDim.Render("Title:"), styleTitle.Render(truncateRunes(it.Title, rightWidth-10))),
+			fmt.Sprintf("%s %s", styleDim.Render("Health:"), healthStyle.Render(healthText)),
+			fmt.Sprintf("%s %s  %s %s", styleDim.Render("Quality:"), lipgloss.NewStyle().Foreground(tokyoYellow).Bold(true).Render(qualityShort[it.Tier]), styleDim.Render("Size:"), styleGreen.Bold(true).Render(it.Size)),
+			fmt.Sprintf("%s %s  %s %s", styleDim.Render("Codec:"), styleAccent.Render(getCodecBadge(it.Codec)), styleDim.Render("Source:"), styleBadgeSource.Render(it.Source)),
+			fmt.Sprintf("%s %s  %s %s", styleDim.Render("Seeds:"), styleBadgeSeedersHigh.Render(fmt.Sprintf("%d ▲", it.Seeders)), styleDim.Render("Peers:"), styleDim.Render(fmt.Sprintf("%d ▼", it.Leechers))),
+			fmt.Sprintf("%s %s", styleDim.Render("Hash:"), styleDim.Render(hash)),
+			fmt.Sprintf("%s %s", styleDim.Render("Type:"), styleDim.Render(episodeHint)),
+			div,
+			lipgloss.NewStyle().Foreground(tokyoCyan).Bold(true).Render("Quick Actions:"),
+			fmt.Sprintf(" %s Download via aria2", styleAccent.Render("[Enter]")),
+			fmt.Sprintf(" %s Stream Zero-Disk", styleGreen.Bold(true).Render("[p]")),
+		)
+
+		for len(rightLines) < usableLines {
+			rightLines = append(rightLines, "")
+		}
+		if len(rightLines) > usableLines {
+			rightLines = rightLines[:usableLines]
+		}
+		rightContent := strings.Join(rightLines, "\n")
+		rightPane = stylePane.Copy().Width(rightWidth).Height(paneHeight).Render(rightContent)
+	} else {
+		rightPane = stylePane.Copy().Width(rightWidth).Height(paneHeight).Align(lipgloss.Center, lipgloss.Center).Render(styleDim.Render("No selection"))
+	}
+
+	topSection := searchRow + "\n" + filterBar
+	if m.showFilterInput {
+		topSection += "\n" + m.filterInput.View()
+	}
+
+	panes := lipgloss.JoinHorizontal(lipgloss.Top, leftPane, rightPane)
+	return lipgloss.JoinVertical(lipgloss.Left, topSection, panes)
+}
+
+func (m model) viewDownloads() string {
+	if len(m.tasks) == 0 {
+		empty := stylePane.Width(m.width - 4).Height(m.height - 8).Align(lipgloss.Center, lipgloss.Center).Render(
+			lipgloss.JoinVertical(lipgloss.Center,
+				styleTitle.Render("No active downloads in aria2 queue"),
+				styleDim.Render("Your queue is currently idle"),
+				"",
+				styleDim.Render("Go to [1: Search] and press [Enter] on any torrent"),
+				styleDim.Render("or run: torq \"Interstellar 1080p\""),
+			),
+		)
+		return empty
+	}
+
+	var lines []string
+	header := fmt.Sprintf("%s %s %s %s %s",
+		styleAccent.Render(fmt.Sprintf("%d Active Downloads", len(m.tasks))),
+		styleDim.Render("│"),
+		styleDim.Render("Aria2 Daemon (Port 6800)"),
+		styleDim.Render("│"),
+		styleDim.Render(fmt.Sprintf("Cap: %s", func() string {
+			if m.config.MaxDownloadLimit == "0" {
+				return "Unlimited"
+			}
+			return m.config.MaxDownloadLimit
+		}())),
+	)
+	lines = append(lines, header, "")
+
+	for i, t := range m.tasks {
+		isSel := i == m.dlCursor
+		name := getTaskDisplayName(t)
+		tot, _ := strconv.ParseInt(t.TotalLength, 10, 64)
+		done, _ := strconv.ParseInt(t.CompletedLength, 10, 64)
+		spd, _ := strconv.ParseInt(t.DownloadSpeed, 10, 64)
+		pct := 0.0
+		if tot > 0 {
+			pct = float64(done) / float64(tot) * 100
+		}
+		barW := m.width - 32
+		if barW > 40 {
+			barW = 40
+		}
+		if barW < 12 {
+			barW = 12
+		}
+		bar := renderProgressBar(pct, barW, tokyoCyan)
+		if t.Status == "paused" {
+			bar = renderProgressBar(pct, barW, tokyoYellow)
+		}
+
+		nameStyle := styleTitle
+		if isSel {
+			nameStyle = styleTabActive.Copy().Width(m.width - 6)
+		}
+		line1 := nameStyle.Render(func() string {
+			prefix := "  "
+			if isSel {
+				prefix = "▶ "
+			}
+			return prefix + truncateRunes(name, m.width-10)
+		}())
+
+		statusTag := fmt.Sprintf("[%s]", strings.ToUpper(t.Status))
+		if t.Status == "active" {
+			statusTag = styleGreen.Render("[ACTIVE]")
+		} else if t.Status == "paused" {
+			statusTag = styleYellow.Render("[PAUSED]")
+		}
+
+		line2 := fmt.Sprintf("     %s %5.1f%%  %s  %s/%s  ▲%s seeds  %s",
+			bar, pct, styleGreen.Render(formatSpeed(spd)), formatBytes(done), formatBytes(tot), t.NumSeeders, statusTag,
+		)
+		lines = append(lines, line1, line2, "")
+	}
+
+	content := strings.Join(lines, "\n")
+	return stylePaneFocused.Copy().Width(m.width - 2).Height(m.height - 6).Render(content)
+}
+
+func (m model) viewStream() string {
+	title := styleTitle.Copy().Foreground(tokyoCyan).Render("⚡ TORQ STREAM ENGINE — ZERO-DISK ARCHITECTURE")
+	guarantee := stylePane.Copy().BorderForeground(tokyoGreen).Width(m.width - 6).Render(
+		lipgloss.JoinVertical(lipgloss.Left,
+			styleGreen.Render("🔒 ZERO-DISK GUARANTEE"),
+			styleDim.Render("• Ephemeral RAM/cache active. Zero permanent files saved to storage."),
+			styleDim.Render("• Bandwidth is strictly isolated to your selected video file."),
+			styleDim.Render("• Streams directly into Rex Player / ExoPlayer via Android Intent."),
+		),
+	)
+
+	var activeView string
+
+	switch m.streamState {
+	case StreamStateIdle:
+		activeView = stylePane.Copy().Width(m.width-6).Height(12).Align(lipgloss.Center, lipgloss.Center).Render(
+			lipgloss.JoinVertical(lipgloss.Center,
+				styleTitle.Render("No active stream"),
+				"",
+				styleDim.Render("Select any torrent in [1: Search] and press [p] to stream immediately"),
+				styleDim.Render("or from command line: torq stream \"Interstellar\""),
+				"",
+				styleAccent.Render("Supports HEVC x265, AVC x264, AV1 with automatic season pack file isolation"),
+			),
+		)
+
+	case StreamStateConnecting:
+		activeView = stylePaneFocused.Copy().Width(m.width - 6).Render(
+			lipgloss.JoinVertical(lipgloss.Left,
+				styleTitle.Render("Connecting to Swarm"),
+				"",
+				fmt.Sprintf("  %s %s", m.spinner.View(), styleAccent.Render(m.streamStatusMsg)),
+				"",
+				styleDim.Render(fmt.Sprintf("Torrent: %s", m.streamItem.Title)),
+				styleDim.Render("Resolving metadata, tracker handshakes, and video file container..."),
+			),
+		)
+
+	case StreamStateSelectingEpisode:
+		var fileRows []string
+		fileRows = append(fileRows, styleTitle.Render("Multi-File Release: Choose Episode to Stream:"), "")
+		for idx, f := range m.streamFiles {
+			isSel := idx == m.streamFileCur
+			line := fmt.Sprintf("[%02d] %s (%s)", idx+1, f.Name, formatBytes(f.Length))
+			if isSel {
+				line = styleTabActive.Render("▶ " + line)
+			} else {
+				line = "   " + line
+			}
+			fileRows = append(fileRows, line)
+		}
+		activeView = stylePaneFocused.Copy().Width(m.width - 6).Render(strings.Join(fileRows, "\n"))
+
+	case StreamStateBuffering, StreamStatePlaying:
 		var bufferedBytes int64 = 0
+		var totBytes int64 = m.streamChosen.Length
 		speedDown := "0.00 MiB/s"
 		speedUp := "0.00 MiB/s"
 		livePeers := 0
 
-		if stats.Live != nil {
-			bufferedBytes = stats.Live.Snapshot.DownloadedBytes
-			speedDown = stats.Live.DownloadSpeed.HumanReadable
-			speedUp = stats.Live.UploadSpeed.HumanReadable
-			livePeers = stats.Live.Snapshot.PeerStats.Live
-		}
-		if bufferedBytes == 0 && stats.ProgressBytes > 0 {
-			bufferedBytes = stats.ProgressBytes
+		if m.streamStats != nil {
+			if m.streamStats.Live != nil {
+				bufferedBytes = m.streamStats.Live.Snapshot.DownloadedBytes
+				speedDown = m.streamStats.Live.DownloadSpeed.HumanReadable
+				speedUp = m.streamStats.Live.UploadSpeed.HumanReadable
+				livePeers = m.streamStats.Live.Snapshot.PeerStats.Live
+			}
+			if bufferedBytes == 0 && m.streamStats.ProgressBytes > 0 {
+				bufferedBytes = m.streamStats.ProgressBytes
+			}
+			if totBytes <= 0 && m.streamStats.TotalBytes > 0 {
+				totBytes = m.streamStats.TotalBytes
+			}
 		}
 
-		totBytes := fileSize
-		if totBytes <= 0 {
-			totBytes = stats.TotalBytes
-		}
 		pct := 0.0
 		if totBytes > 0 {
 			pct = float64(bufferedBytes) / float64(totBytes) * 100
@@ -1975,581 +2849,118 @@ func runStreamLoop(torrentID int, title, fileName, cleanName, codec string, file
 			}
 		}
 
-		cols, lines := getTerminalSize(fd)
-		divLen := cols - 4
-		if divLen < 40 {
-			divLen = 40
+		bar := renderProgressBar(pct, 32, tokyoGreen)
+		if m.streamPaused {
+			bar = renderProgressBar(pct, 32, tokyoYellow)
 		}
 
-		barWidth := cols - 32
-		if barWidth < 12 {
-			barWidth = 12
-		}
-		if barWidth > 40 {
-			barWidth = 40
-		}
-		filled := int(float64(barWidth) * pct / 100.0)
-		if filled > barWidth {
-			filled = barWidth
-		}
-		empty := barWidth - filled
-
-		var frame []string
-		hdr := fmt.Sprintf("%s%s⚡ TORQ STREAM ENGINE%s | %s%sZERO-DISK MODE%s", Bold, Cyan, Reset, Bold, Green, Reset)
-		frame = append(frame, "\r"+hdr+ClearLine)
-		frame = append(frame, "\r"+Dim+strings.Repeat("━", divLen)+Reset+ClearLine)
-
-		dispTitle := title
-		if len(dispTitle) > cols-12 {
-			dispTitle = dispTitle[:cols-15] + "..."
-		}
-		dispFile := fileName
-		if len(dispFile) > cols-12 {
-			dispFile = dispFile[:cols-15] + "..."
+		statusLabel := styleGreen.Render("▶ STREAMING LIVE TO PLAYER")
+		if m.streamPaused {
+			statusLabel = styleYellow.Render("❚❚ PAUSED")
 		}
 
-		frame = append(frame, "\r"+fmt.Sprintf(" %sTitle:%s  %s%s%s", Bold, Reset, Bold, dispTitle, Reset)+ClearLine)
-		frame = append(frame, "\r"+fmt.Sprintf(" %sFile:%s   %s%s%s (%s)", Bold, Reset, Yellow, dispFile, Reset, formatBytes(fileSize))+ClearLine)
-		frame = append(frame, "\r"+fmt.Sprintf(" %sCodec:%s  %s%s%s", Bold, Reset, Cyan, codec, Reset)+ClearLine)
-		frame = append(frame, "\r"+fmt.Sprintf(" %sStatus:%s %s▶ STREAMING LIVE TO PLAYER%s", Bold, Reset, Green, Reset)+ClearLine)
-		frame = append(frame, "\r"+ClearLine)
-
-		frame = append(frame, "\r"+fmt.Sprintf(" %sDIRECT VIDEO STREAM URLS:%s", Bold, Reset)+ClearLine)
-		frame = append(frame, "\r"+fmt.Sprintf("  %s🔗 Rex Player / Local:%s %s%s%s", Bold, Reset, Cyan, streamURL, Reset)+ClearLine)
-		if lanURL != "" {
-			frame = append(frame, "\r"+fmt.Sprintf("  %s🌐 Wi-Fi / TV LAN:     %s %s%s%s", Bold, Reset, Magenta, lanURL, Reset)+ClearLine)
-		}
-		frame = append(frame, "\r"+ClearLine)
-
-		fillStr := fmt.Sprintf("%s%s%s%s", Bold, Green, strings.Repeat("█", filled), Reset)
-		emptyStr := fmt.Sprintf("%s%s%s", Dim, strings.Repeat("░", empty), Reset)
-		barDisplay := fmt.Sprintf(" Buffer: [%s%s] %s%5.1f%%%s (%s / %s)", fillStr, emptyStr, Bold, pct, Reset, formatBytes(bufferedBytes), formatBytes(totBytes))
-		frame = append(frame, "\r"+barDisplay+ClearLine)
-
-		metrics := fmt.Sprintf(" Stream Rate: %s▼ %s%s  %s▲ %s%s  |  Swarm: %s%d peers%s",
-			Green, speedDown, Reset,
-			Dim, speedUp, Reset,
-			Yellow, livePeers, Reset)
-		frame = append(frame, "\r"+metrics+ClearLine)
-		frame = append(frame, "\r"+ClearLine)
-
-		if codec == "AV1" {
-			frame = append(frame, "\r"+fmt.Sprintf(" %s⚠️ AV1 Notice: If video is blank, your device lacks AV1 HW decode. Try an x264/x265 release.%s", Yellow, Reset)+ClearLine)
+		lanLine := ""
+		if m.streamLanURL != "" {
+			lanLine = fmt.Sprintf("\n%s %s", styleDim.Render("🌐 Wi-Fi / TV LAN:    "), styleAccent.Render(m.streamLanURL))
 		}
 
-		frame = append(frame, "\r"+fmt.Sprintf(" %s🔒 ZERO-DISK GUARANTEE:%s", Yellow, Reset)+ClearLine)
-		frame = append(frame, "\r"+fmt.Sprintf(" %sEphemeral cache active. No file is saved to Downloads. Purged on exit.%s", Dim, Reset)+ClearLine)
+		activeView = stylePaneFocused.Copy().Width(m.width - 6).Render(
+			lipgloss.JoinVertical(lipgloss.Left,
+				fmt.Sprintf("%s %s", styleTitle.Render("Media:"), styleTitle.Render(truncate(m.streamItem.Title, m.width-18))),
+				fmt.Sprintf("%s %s (%s)", styleDim.Render("File: "), styleYellow.Render(truncate(m.streamChosen.Name, m.width-25)), formatBytes(m.streamChosen.Length)),
+				fmt.Sprintf("%s %s │ %s", styleDim.Render("Codec:"), styleAccent.Render(getCodecBadge(m.streamCodec)), statusLabel),
+				"",
+				fmt.Sprintf("Buffer: [%s] %5.1f%% (%s / %s)", bar, pct, formatBytes(bufferedBytes), formatBytes(totBytes)),
+				fmt.Sprintf("Rate:   %s ▼ %s  %s ▲ %s │ Swarm: %s %d peers",
+					styleGreen.Render("Down:"), speedDown,
+					styleDim.Render("Up:"), speedUp,
+					styleYellow.Render("●"), livePeers,
+				),
+				"",
+				fmt.Sprintf("%s %s%s", styleDim.Render("🔗 Rex Player / Local:"), styleAccent.Render(m.streamURL), lanLine),
+			),
+		)
 
-		for len(frame) < lines-3 {
-			frame = append(frame, "\r"+ClearLine)
-		}
-
-		if statusMsg != "" {
-			frame = append(frame, "\r"+fmt.Sprintf("%s✔ %s%s", Green, statusMsg, Reset)+ClearLine)
-			statusMsg = ""
-		} else {
-			frame = append(frame, "\r"+Dim+strings.Repeat("━", divLen)+Reset+ClearLine)
-		}
-
-		footer := fmt.Sprintf("%s[o]%s Re-open in Player  %s[c]%s Copy URL  %s[q]%s Stop & Purge Cache",
-			Bold, Reset, Bold, Reset, Bold, Reset)
-		frame = append(frame, "\r"+footer+ClearLine)
-
-		fmt.Print(MoveTop + strings.Join(frame, "\r\n") + "\r")
-
-		if hasKeyInput(fd, 400*time.Millisecond) {
-			k := readKey(fd)
-			switch strings.ToLower(k) {
-			case "o":
-				openVideoPlayer(streamURL)
-				statusMsg = "Re-sent player intent for Rex Player."
-			case "c":
-				if copyToClipboard(streamURL) {
-					statusMsg = "Stream URL copied to clipboard!"
-				} else {
-					statusMsg = "Failed to copy URL."
-				}
-			case "q", "quit", "esc", "x":
-				return
-			}
-		}
+	case StreamStateError:
+		activeView = stylePane.Copy().BorderForeground(tokyoRed).Width(m.width - 6).Render(
+			lipgloss.JoinVertical(lipgloss.Left,
+				styleRed.Render("✖ Stream Initialization Failed"),
+				"",
+				styleDim.Render(m.streamError),
+				"",
+				styleDim.Render("Try choosing another release with more seeders or download via aria2c."),
+			),
+		)
 	}
+
+	return lipgloss.JoinVertical(lipgloss.Left, title, "", guarantee, "", activeView)
 }
 
-func handleStreamCommand(target, sourceFlag, qualityFlag string) {
-	if strings.HasPrefix(target, "magnet:?") {
-		item := TorrentItem{
-			Title:  "Direct Magnet Stream",
-			Magnet: target,
-			Source: "Magnet",
-		}
-		streamDashboard(item)
-		return
+func (m model) viewSettings() string {
+	cfg := m.config
+	downCap := cfg.MaxDownloadLimit
+	if downCap == "0" {
+		downCap = "Unlimited"
+	}
+	upCap := cfg.MaxUploadLimit
+	if upCap == "0" {
+		upCap = "Unlimited"
 	}
 
-	if target == "" {
-		fmt.Printf("%sEnter search query to stream (or magnet URI): %s", Bold, Reset)
-		reader := bufio.NewReader(os.Stdin)
-		inputTarget, err := reader.ReadString('\n')
-		if err != nil || strings.TrimSpace(inputTarget) == "" {
-			fmt.Printf("%sNo stream target provided.%s\n", Red, Reset)
-			return
-		}
-		target = strings.TrimSpace(inputTarget)
-		if strings.HasPrefix(target, "magnet:?") {
-			item := TorrentItem{
-				Title:  "Direct Magnet Stream",
-				Magnet: target,
-				Source: "Magnet",
-			}
-			streamDashboard(item)
-			return
-		}
-	}
+	left := stylePaneFocused.Copy().Width(m.width/2 - 2).Height(m.height - 8).Render(
+		lipgloss.JoinVertical(lipgloss.Left,
+			styleTitle.Copy().Foreground(tokyoCyan).Render("Bandwidth & Torq Daemon"),
+			"",
+			fmt.Sprintf("%s %s", styleDim.Render("Download Cap:"), styleGreen.Render(downCap)),
+			fmt.Sprintf("%s %s", styleDim.Render("Upload Cap:  "), styleGreen.Render(upCap)),
+			"",
+			styleDim.Render("────────────────────────────────"),
+			"",
+			styleDim.Render("Download Dir:"),
+			styleAccent.Render(getDownloadsDir()),
+			"",
+			styleDim.Render("Optimized Trackers:"),
+			styleDim.Render(fmt.Sprintf("%d high-speed trackers injected", len(topTrackers))),
+			"",
+			stylePane.Copy().Width(m.width/2 - 8).Render(
+				lipgloss.JoinVertical(lipgloss.Left,
+					styleTitle.Render("CLI Bandwidth Control:"),
+					styleDim.Render("torq limit <speed>       e.g. torq limit 2M"),
+					styleDim.Render("torq limit <down> <up>  e.g. torq limit 3M 500K"),
+					styleDim.Render("torq limit 0            Remove all caps"),
+					"",
+					styleAccent.Render("Press [l] to toggle 2M cap instantly"),
+				),
+			),
+		),
+	)
 
-	results := performSearch(target, sourceFlag)
-	if len(results) == 0 {
-		fmt.Printf("%sNo results found for '%s'.%s\n", Yellow, target, Reset)
-		return
-	}
+	right := stylePane.Copy().Width(m.width/2 - 2).Height(m.height - 8).Render(
+		lipgloss.JoinVertical(lipgloss.Left,
+			styleTitle.Render("Navigation & Keybindings"),
+			"",
+			fmt.Sprintf("%s  Switch tabs", styleAccent.Render("[Tab] / [Shift+Tab] / [1-4]")),
+			fmt.Sprintf("%s  Search / Type query", styleAccent.Render("[i]")),
+			fmt.Sprintf("%s  Filter results fuzzy", styleAccent.Render("[/]")),
+			fmt.Sprintf("%s  Navigate items", styleAccent.Render("[▲/▼] / [j/k]")),
+			fmt.Sprintf("%s  Queue download", styleAccent.Render("[Enter] / [d]")),
+			fmt.Sprintf("%s  Stream Zero-Disk (Rex)", styleAccent.Render("[p]")),
+			fmt.Sprintf("%s  Copy magnet link", styleAccent.Render("[c] / [m]")),
+			fmt.Sprintf("%s  Pause/Resume download", styleAccent.Render("[Space] in Queue")),
+			fmt.Sprintf("%s  Cancel download / stream", styleAccent.Render("[x]")),
+			"",
+			styleTitle.Render("Termux & Android Engine"),
+			styleDim.Render("✔ Automatic fallback DNS (Termux resolv fix)"),
+			styleDim.Render("✔ Ephemeral zero-disk streaming via rqbit"),
+			styleDim.Render("✔ Native am start Intent for Rex / ExoPlayer"),
+			styleDim.Render("✔ Full aarch64 native build (Zero Python)"),
+		),
+	)
 
-	sort.SliceStable(results, func(i, j int) bool {
-		return results[i].Seeders > results[j].Seeders
-	})
-
-	streamDashboard(results[0])
+	return lipgloss.JoinHorizontal(lipgloss.Top, left, right)
 }
 
-func cancelDownloads(target string) {
-	ensureAriaDaemon(getDownloadsDir())
-	active := getActiveTasks()
-	if len(active) == 0 {
-		fmt.Printf("%sNo active or waiting downloads to cancel.%s\n", Yellow, Reset)
-		return
-	}
-	if target == "all" || target == "" {
-		for _, t := range active {
-			_, _ = ariaRPC("aria2.forceRemove", []interface{}{t.GID})
-			_, _ = ariaRPC("aria2.remove", []interface{}{t.GID})
-		}
-		_, _ = ariaRPC("aria2.purgeDownloadResult", nil)
-		fmt.Printf("%s✔ Cancelled %d active download(s).%s\n", Green, len(active), Reset)
-		return
-	}
-	num, err := strconv.Atoi(target)
-	if err == nil && num >= 1 && num <= len(active) {
-		t := active[num-1]
-		_, _ = ariaRPC("aria2.forceRemove", []interface{}{t.GID})
-		_, _ = ariaRPC("aria2.remove", []interface{}{t.GID})
-		_, _ = ariaRPC("aria2.purgeDownloadResult", nil)
-		fmt.Printf("%s✔ Cancelled download #%d.%s\n", Green, num, Reset)
-		return
-	}
-	fmt.Printf("%sInvalid download index: %s%s\n", Red, target, Reset)
-}
-
-func pauseDownloads(target string) {
-	ensureAriaDaemon(getDownloadsDir())
-	active := getActiveTasks()
-	if len(active) == 0 {
-		fmt.Printf("%sNo active downloads to pause.%s\n", Yellow, Reset)
-		return
-	}
-	if target == "all" || target == "" {
-		_, _ = ariaRPC("aria2.pauseAll", nil)
-		fmt.Printf("%s✔ Paused all active downloads.%s\n", Green, Reset)
-		return
-	}
-	num, err := strconv.Atoi(target)
-	if err == nil && num >= 1 && num <= len(active) {
-		t := active[num-1]
-		_, _ = ariaRPC("aria2.pause", []interface{}{t.GID})
-		fmt.Printf("%s✔ Paused download #%d.%s\n", Green, num, Reset)
-		return
-	}
-	fmt.Printf("%sInvalid download index: %s%s\n", Red, target, Reset)
-}
-
-func resumeDownloads(target string) {
-	ensureAriaDaemon(getDownloadsDir())
-	active := getActiveTasks()
-	if len(active) == 0 {
-		fmt.Printf("%sNo downloads to resume.%s\n", Yellow, Reset)
-		return
-	}
-	if target == "all" || target == "" {
-		_, _ = ariaRPC("aria2.unpauseAll", nil)
-		fmt.Printf("%s✔ Resumed all downloads.%s\n", Green, Reset)
-		return
-	}
-	num, err := strconv.Atoi(target)
-	if err == nil && num >= 1 && num <= len(active) {
-		t := active[num-1]
-		_, _ = ariaRPC("aria2.unpause", []interface{}{t.GID})
-		fmt.Printf("%s✔ Resumed download #%d.%s\n", Green, num, Reset)
-		return
-	}
-	fmt.Printf("%sInvalid download index: %s%s\n", Red, target, Reset)
-}
-
-func parseSpeedLimit(s string) (string, error) {
-	s = strings.TrimSpace(strings.ToLower(s))
-	if s == "" || s == "0" || s == "none" || s == "off" || s == "unlimited" || s == "max" {
-		return "0", nil
-	}
-	s = strings.TrimSuffix(s, "/s")
-	s = strings.TrimSuffix(s, "ps")
-	s = strings.TrimSuffix(s, "b")
-	s = strings.TrimSuffix(s, "i")
-
-	if strings.HasSuffix(s, "k") {
-		val := strings.TrimSuffix(s, "k")
-		if _, err := strconv.ParseFloat(val, 64); err == nil {
-			return strings.ToUpper(val) + "K", nil
-		}
-	}
-	if strings.HasSuffix(s, "m") {
-		val := strings.TrimSuffix(s, "m")
-		if _, err := strconv.ParseFloat(val, 64); err == nil {
-			return strings.ToUpper(val) + "M", nil
-		}
-	}
-	if strings.HasSuffix(s, "g") {
-		val := strings.TrimSuffix(s, "g")
-		if _, err := strconv.ParseFloat(val, 64); err == nil {
-			return strings.ToUpper(val) + "G", nil
-		}
-	}
-	if _, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return s, nil
-	}
-	return "", fmt.Errorf("invalid speed limit '%s'. Examples: 2M, 500K, 0", s)
-}
-
-func formatSpeedBadge(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" || s == "0" {
-		return fmt.Sprintf("%sUnlimited%s (0)", Green, Reset)
-	}
-	if b, err := strconv.ParseInt(s, 10, 64); err == nil && b > 0 {
-		return fmt.Sprintf("%s%s%s", Yellow, formatSpeed(b), Reset)
-	}
-	return fmt.Sprintf("%s%s/s%s", Yellow, s, Reset)
-}
-
-func handleLimitCommand(downArg, upArg string) {
-	ensureAriaDaemon(getDownloadsDir())
-	cfg := loadTorqConfig()
-
-	// If no arguments provided, display current limit status
-	if downArg == "" && upArg == "" {
-		liveDown := cfg.MaxDownloadLimit
-		liveUp := cfg.MaxUploadLimit
-		if raw, err := ariaRPC("aria2.getGlobalOption", nil); err == nil {
-			var opts map[string]string
-			if json.Unmarshal(raw, &opts) == nil {
-				if d, ok := opts["max-overall-download-limit"]; ok && d != "" {
-					liveDown = d
-				}
-				if u, ok := opts["max-overall-upload-limit"]; ok && u != "" {
-					liveUp = u
-				}
-			}
-		}
-
-		fmt.Printf("\r\n%s%s⚡ TORQ BANDWIDTH LIMITER%s\r\n", Bold, Cyan, Reset)
-		fmt.Printf("%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\r\n", Dim, Reset)
-		fmt.Printf("  %sDownload Cap:%s  %s\r\n", Bold, Reset, formatSpeedBadge(liveDown))
-		fmt.Printf("  %sUpload Cap:  %s  %s\r\n", Bold, Reset, formatSpeedBadge(liveUp))
-		fmt.Printf("%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\r\n", Dim, Reset)
-		fmt.Printf(" %sUsage:%s\r\n", Bold, Reset)
-		fmt.Printf("   torq limit <speed>       %s(e.g., torq limit 2M, torq limit 500K)%s\r\n", Dim, Reset)
-		fmt.Printf("   torq limit <down> <up>   %s(e.g., torq limit 3M 500K)%s\r\n", Dim, Reset)
-		fmt.Printf("   torq limit 0             %s(Remove all caps / Full unlimited speed)%s\r\n\r\n", Dim, Reset)
-		return
-	}
-
-	parsedDown, err := parseSpeedLimit(downArg)
-	if err != nil {
-		fmt.Printf("\r\n%s✖ %v%s\r\n\r\n", Red, err, Reset)
-		return
-	}
-
-	parsedUp := cfg.MaxUploadLimit
-	if upArg != "" {
-		u, err := parseSpeedLimit(upArg)
-		if err != nil {
-			fmt.Printf("\r\n%s✖ %v%s\r\n\r\n", Red, err, Reset)
-			return
-		}
-		parsedUp = u
-	}
-
-	// Update live running aria2 daemon
-	changeOpts := map[string]string{
-		"max-overall-download-limit": parsedDown,
-		"max-overall-upload-limit":   parsedUp,
-	}
-	_, err = ariaRPC("aria2.changeGlobalOption", []interface{}{changeOpts})
-	if err != nil {
-		fmt.Printf("\r\n%s✖ Failed communicating with aria2 daemon: %v%s\r\n\r\n", Red, err, Reset)
-		return
-	}
-
-	// Persist to configuration
-	cfg.MaxDownloadLimit = parsedDown
-	cfg.MaxUploadLimit = parsedUp
-	_ = saveTorqConfig(cfg)
-
-	fmt.Printf("\r\n%s%s⚡ TORQ BANDWIDTH LIMITER UPDATED%s\r\n", Bold, Green, Reset)
-	fmt.Printf("%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\r\n", Dim, Reset)
-	fmt.Printf("  %s✔ Download Cap:%s  %s\r\n", Bold, Reset, formatSpeedBadge(parsedDown))
-	fmt.Printf("  %s✔ Upload Cap:  %s  %s\r\n", Bold, Reset, formatSpeedBadge(parsedUp))
-	fmt.Printf("%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\r\n", Dim, Reset)
-	if parsedDown != "0" {
-		fmt.Printf(" Active and future background downloads will respect this limit.\r\n")
-		fmt.Printf(" %sTo remove limit anytime: torq limit 0%s\r\n\r\n", Dim, Reset)
-	} else {
-		fmt.Printf(" Speed limits removed. Downloading at maximum connection rate!\r\n\r\n")
-	}
-}
-
-func getTaskDisplayName(t AriaTask) string {
-	if t.Bittorrent != nil && t.Bittorrent.Info != nil && t.Bittorrent.Info.Name != "" {
-		return t.Bittorrent.Info.Name
-	}
-	if len(t.Files) > 0 && t.Files[0].Path != "" {
-		p := t.Files[0].Path
-		if strings.HasPrefix(p, "[METADATA]") {
-			clean := strings.TrimPrefix(p, "[METADATA]")
-			if unesc, err := url.QueryUnescape(clean); err == nil {
-				return unesc
-			}
-			return clean
-		}
-		return filepath.Base(p)
-	}
-	return "Active Torrent"
-}
-
-func queueManager(destDir string) {
-	ensureAriaDaemon(destDir)
-
-	fd := int(os.Stdin.Fd())
-	oldState, err := term.MakeRaw(fd)
-	if err == nil {
-		defer term.Restore(fd, oldState)
-	}
-	fmt.Print("\033[?1049h\033[?25l" + ClearScrn)
-	defer fmt.Print("\033[?25h\033[?1049l\r\n")
-
-	selectedIdx := 0
-	statusMsg := ""
-
-	for {
-		cols, lines, err := term.GetSize(fd)
-		if err != nil || cols <= 0 {
-			cols, lines = 80, 24
-		}
-
-		activeTasks := getActiveTasks()
-		totalItems := len(activeTasks)
-
-		if totalItems == 0 {
-			selectedIdx = 0
-		} else {
-			if selectedIdx >= totalItems {
-				selectedIdx = totalItems - 1
-			}
-			if selectedIdx < 0 {
-				selectedIdx = 0
-			}
-		}
-
-		divLen := cols - 2
-		if divLen > 78 {
-			divLen = 78
-		}
-		if divLen < 1 {
-			divLen = 1
-		}
-
-		var frame []string
-		cfg := loadTorqConfig()
-		capBadge := ""
-		if cfg.MaxDownloadLimit != "0" {
-			capBadge = fmt.Sprintf(" %s[Cap: %s]%s", Yellow, cfg.MaxDownloadLimit, Reset)
-		}
-		hdr := fmt.Sprintf("%s%s⚡ TORQ ACTIVE DOWNLOAD QUEUE%s%s %s───%s %s%d Active%s", Bold, Cyan, Reset, capBadge, Dim, Reset, Yellow, totalItems, Reset)
-		frame = append(frame, "\r"+hdr+ClearLine)
-		frame = append(frame, "\r"+Dim+strings.Repeat("━", divLen)+Reset+ClearLine)
-
-		if totalItems == 0 {
-			frame = append(frame, "\r"+ClearLine)
-			frame = append(frame, "\r"+fmt.Sprintf("   %sℹ No active or paused downloads in queue.%s", Yellow, Reset)+ClearLine)
-			frame = append(frame, "\r"+ClearLine)
-			frame = append(frame, "\r"+fmt.Sprintf("   %sSearch & start any download anytime using:%s", Dim, Reset)+ClearLine)
-			frame = append(frame, "\r"+fmt.Sprintf("   %s%storq \"<media name>\"%s", Bold, White, Reset)+ClearLine)
-			frame = append(frame, "\r"+ClearLine)
-		} else {
-			for idx, t := range activeTasks {
-				isActive := (idx == selectedIdx)
-				tName := getTaskDisplayName(t)
-				maxTitle := cols - 16
-				if maxTitle < 12 {
-					maxTitle = 12
-				}
-				titleDisp := truncateRunes(tName, maxTitle)
-
-				tot, _ := strconv.ParseInt(t.TotalLength, 10, 64)
-				done, _ := strconv.ParseInt(t.CompletedLength, 10, 64)
-				spd, _ := strconv.ParseInt(t.DownloadSpeed, 10, 64)
-				seeders, _ := strconv.Atoi(t.NumSeeders)
-				conns, _ := strconv.Atoi(t.Connections)
-
-				isMeta := false
-				if len(t.Files) > 0 && (strings.HasPrefix(t.Files[0].Path, "[METADATA]") || strings.HasPrefix(t.Files[0].Path, "[MEMORY]")) {
-					isMeta = true
-				}
-
-				pct := 0.0
-				if tot > 0 && !isMeta {
-					pct = (float64(done) / float64(tot)) * 100.0
-				}
-				var etaSec int64
-				if spd > 0 && tot > done {
-					etaSec = (tot - done) / spd
-				}
-
-				var line1 string
-				if isActive {
-					line1 = fmt.Sprintf(" %s %s[%2d]%s %s%s%s", HlArrow, Cyan, idx+1, Reset, HlBg, titleDisp, Reset)
-				} else {
-					line1 = fmt.Sprintf("   %s[%2d]%s %s", Cyan, idx+1, Reset, titleDisp)
-				}
-
-				statusBadge := ""
-				switch {
-				case isMeta:
-					statusBadge = fmt.Sprintf("%s◐ METADATA%s", Magenta, Reset)
-				case t.Status == "active":
-					statusBadge = fmt.Sprintf("%s● DOWNLOADING (%s)%s", Green, formatSpeed(spd), Reset)
-				case t.Status == "paused":
-					statusBadge = fmt.Sprintf("%s❚❚ PAUSED%s", Yellow, Reset)
-				case t.Status == "complete":
-					statusBadge = fmt.Sprintf("%s✔ COMPLETED%s", Cyan, Reset)
-				default:
-					statusBadge = fmt.Sprintf("%s● %s%s", Yellow, strings.ToUpper(t.Status), Reset)
-				}
-
-				barW := cols - 35
-				if barW < 10 {
-					barW = 10
-				}
-				if barW > 25 {
-					barW = 25
-				}
-				filled := int(float64(barW) * pct / 100.0)
-				if filled > barW {
-					filled = barW
-				}
-				empty := barW - filled
-				if empty < 0 {
-					empty = 0
-				}
-				fillStr := fmt.Sprintf("%s%s%s%s", Bold, Cyan, strings.Repeat("█", filled), Reset)
-				emptyStr := fmt.Sprintf("%s%s%s", Dim, strings.Repeat("░", empty), Reset)
-				barDisp := fmt.Sprintf("[%s%s] %5.1f%%", fillStr, emptyStr, pct)
-
-				line2 := fmt.Sprintf("       %s  %s", barDisp, statusBadge)
-
-				line3 := fmt.Sprintf("       %sData:%s %s/%s  %sPeers:%s %d (%d seeds)  %sETA:%s %s",
-					Bold, Reset, formatBytes(done), formatBytes(tot),
-					Bold, Reset, conns, seeders,
-					Bold, Reset, formatTime(etaSec))
-
-				frame = append(frame, "\r"+line1+ClearLine)
-				frame = append(frame, "\r"+line2+ClearLine)
-				frame = append(frame, "\r"+line3+ClearLine)
-				frame = append(frame, "\r"+ClearLine)
-			}
-		}
-
-		for len(frame) < lines-2 {
-			frame = append(frame, "\r"+ClearLine)
-		}
-
-		if statusMsg != "" {
-			frame = append(frame, "\r"+fmt.Sprintf("%s✔ %s%s", Green, statusMsg, Reset)+ClearLine)
-			statusMsg = ""
-		} else {
-			frame = append(frame, "\r"+Dim+strings.Repeat("━", divLen)+Reset+ClearLine)
-		}
-
-		var footer string
-		if totalItems > 0 {
-			footer = fmt.Sprintf("%s[▲/▼]%s Move  %s[Enter]%s Dashboard  %s[p]%s Pause/Resume  %s[c]%s Cancel  %s[q]%s Return",
-				Bold, Reset, Bold, Reset, Bold, Reset, Bold, Reset, Bold, Reset)
-		} else {
-			footer = fmt.Sprintf("%s[q/Esc/Enter]%s Return to Terminal", Bold, Reset)
-		}
-		frame = append(frame, "\r"+footer+ClearLine)
-
-		fmt.Print(MoveTop + strings.Join(frame, "\r\n") + "\r")
-
-		if hasKeyInput(fd, 500*time.Millisecond) {
-			k := readKey(fd)
-			switch strings.ToLower(k) {
-			case "q", "quit", "esc":
-				return
-			case "up", "k":
-				if selectedIdx > 0 {
-					selectedIdx--
-				}
-			case "down", "j":
-				if selectedIdx < totalItems-1 {
-					selectedIdx++
-				}
-			case "home":
-				selectedIdx = 0
-			case "end":
-				if totalItems > 0 {
-					selectedIdx = totalItems - 1
-				}
-			case "p", "space":
-				if totalItems > 0 {
-					t := activeTasks[selectedIdx]
-					if t.Status == "paused" {
-						unpauseDownload(t.GID)
-						statusMsg = "Download resumed!"
-					} else {
-						pauseDownload(t.GID)
-						statusMsg = "Download paused!"
-					}
-				}
-			case "c", "x":
-				if totalItems > 0 {
-					t := activeTasks[selectedIdx]
-					removeDownload(t.GID)
-					_, _ = ariaRPC("aria2.purgeDownloadResult", nil)
-					statusMsg = "Download cancelled!"
-					if selectedIdx >= totalItems-1 && selectedIdx > 0 {
-						selectedIdx--
-					}
-				}
-			case "enter", "a":
-				if totalItems > 0 {
-					t := activeTasks[selectedIdx]
-					tName := getTaskDisplayName(t)
-					runDownloadLoop(t.GID, tName, "Queue", destDir, fd)
-					fmt.Print("\033[?1049h\033[?25l" + ClearScrn)
-				} else {
-					return
-				}
-			}
-		}
-	}
-}
+// ========== SELF UPDATE & STANDALONE CLI ==========
 
 func fetchBinary(targetURL string) ([]byte, error) {
 	client := &http.Client{Timeout: 30 * time.Second}
@@ -2609,401 +3020,31 @@ func selfUpdate() {
 	fmt.Printf("%s✔ Successfully updated torq to the latest version!%s\n", Green, Reset)
 }
 
-func runTUI(allItems []TorrentItem, initialQuery string) {
-	fd := int(os.Stdin.Fd())
-	oldState, err := term.MakeRaw(fd)
-	if err == nil {
-		defer term.Restore(fd, oldState)
-	}
-	fmt.Print("\033[?1049h\033[?25l" + ClearScrn)
-	defer fmt.Print("\033[?25h\033[?1049l\r\n")
-
-	tierFilters := append([]string{"ALL"}, qualityOrder...)
-	currentTierIdx := 0
-	sourceFilters := []string{"ALL", "ThePirateBay", "YTS", "Nyaa", "AnimeTosho"}
-	currentSourceIdx := 0
-	searchFilter := ""
-
-	selectedIdx := 0
-	statusMsg := ""
-	destDir := getDownloadsDir()
-
-	for {
-		cols, lines, err := term.GetSize(fd)
-		if err != nil || cols <= 0 {
-			cols, lines = 80, 24
-		}
-
-		var filtered []TorrentItem
-		targetTier := tierFilters[currentTierIdx]
-		targetSource := sourceFilters[currentSourceIdx]
-
-		for _, item := range allItems {
-			if targetTier != "ALL" && item.Tier != targetTier {
-				continue
-			}
-			if targetSource != "ALL" && item.Source != targetSource {
-				continue
-			}
-			if searchFilter != "" && !strings.Contains(strings.ToLower(item.Title), strings.ToLower(searchFilter)) {
-				continue
-			}
-			filtered = append(filtered, item)
-		}
-
-		totalItems := len(filtered)
-		if totalItems == 0 {
-			selectedIdx = 0
-		} else {
-			if selectedIdx >= totalItems {
-				selectedIdx = totalItems - 1
-			}
-			if selectedIdx < 0 {
-				selectedIdx = 0
-			}
-		}
-
-		divLen := cols - 2
-		if divLen > 78 {
-			divLen = 78
-		}
-		if divLen < 1 {
-			divLen = 1
-		}
-
-		fixedLines := 4
-		if searchFilter != "" {
-			fixedLines++
-		}
-		availLines := lines - fixedLines - 2
-		if availLines < 4 {
-			availLines = 4
-		}
-		itemsPerPage := availLines / 2
-		if itemsPerPage < 2 {
-			itemsPerPage = 2
-		}
-
-		totalPages := int(math.Ceil(float64(totalItems) / float64(itemsPerPage)))
-		if totalPages < 1 {
-			totalPages = 1
-		}
-		currentPage := (selectedIdx / itemsPerPage) + 1
-		if totalItems == 0 {
-			currentPage = 1
-		}
-
-		startIdx := (currentPage - 1) * itemsPerPage
-		endIdx := startIdx + itemsPerPage
-		if endIdx > totalItems {
-			endIdx = totalItems
-		}
-
-		var frame []string
-
-		tierLabel := targetTier
-		if s, ok := qualityShort[targetTier]; ok {
-			tierLabel = s
-		}
-		qDisp := initialQuery
-		if len(qDisp) > 16 {
-			qDisp = qDisp[:16]
-		}
-		srcLabel := targetSource
-		switch srcLabel {
-		case "ThePirateBay":
-			srcLabel = "TPB"
-		case "AnimeTosho":
-			srcLabel = "Tosho"
-		}
-		hdr := fmt.Sprintf("%s%s⚡ TORQ%s | %s%s%s%s | %s%s%s | %s%s%s | Pg: %s%d/%d%s",
-			Bold, Cyan, Reset,
-			Bold, Yellow, qDisp, Reset,
-			Magenta, tierLabel, Reset,
-			Blue, srcLabel, Reset,
-			Bold, currentPage, totalPages, Reset)
-		frame = append(frame, "\r"+hdr+ClearLine)
-		frame = append(frame, "\r"+Dim+strings.Repeat("━", divLen)+Reset+ClearLine)
-
-		if searchFilter != "" {
-			frame = append(frame, "\r"+fmt.Sprintf("%sFilter (/): %s%s", Yellow, searchFilter, Reset)+ClearLine)
-		}
-
-		if totalItems == 0 {
-			frame = append(frame, "\r"+fmt.Sprintf("   %sNo torrents found matching active filters.%s", Yellow, Reset)+ClearLine)
-			frame = append(frame, "\r"+fmt.Sprintf("   %sPress 't' to change tier or 's' to change source.%s", Dim, Reset)+ClearLine)
-		} else {
-			for idx := startIdx; idx < endIdx; idx++ {
-				it := filtered[idx]
-				isActive := (idx == selectedIdx)
-
-				badge := ""
-				switch it.Tier {
-				case "Highest Quality (4K / UHD / Remux)":
-					badge = Magenta + "[4K]" + Reset
-				case "High Quality (1080p / FHD / BD)":
-					badge = Green + "[1080p]" + Reset
-				case "Medium Quality (720p / HD)":
-					badge = Yellow + "[720p]" + Reset
-				case "Low Quality (480p / SD / CAM)":
-					badge = Red + "[480p]" + Reset
-				default:
-					badge = Cyan + "[General]" + Reset
-				}
-
-				maxTitle := cols - 18
-				if maxTitle < 12 {
-					maxTitle = 12
-				}
-				titleDisp := truncateRunes(it.Title, maxTitle)
-
-				var line1 string
-				if isActive {
-					line1 = fmt.Sprintf(" %s %s[%2d]%s %s %s%s%s", HlArrow, Cyan, idx+1, Reset, badge, HlBg, titleDisp, Reset)
-				} else {
-					line1 = fmt.Sprintf("   %s[%2d]%s %s %s", Cyan, idx+1, Reset, badge, titleDisp)
-				}
-
-				sColor := Red
-				if it.Seeders > 5 {
-					sColor = Green
-				} else if it.Seeders > 0 {
-					sColor = Yellow
-				}
-
-				itemSrc := it.Source
-				switch itemSrc {
-				case "ThePirateBay":
-					itemSrc = "TPB"
-				case "AnimeTosho":
-					itemSrc = "Tosho"
-				}
-
-				line2 := fmt.Sprintf("       %s[%s]%s  %s%s%s  ▲ %s%d%s  ▼ %s%d%s",
-					Magenta, itemSrc, Reset,
-					Yellow, it.Size, Reset,
-					sColor, it.Seeders, Reset,
-					Dim, it.Leechers, Reset)
-
-				frame = append(frame, "\r"+line1+ClearLine)
-				frame = append(frame, "\r"+line2+ClearLine)
-			}
-		}
-
-		for len(frame) < lines-2 {
-			frame = append(frame, "\r"+ClearLine)
-		}
-
-		if statusMsg != "" {
-			frame = append(frame, "\r"+fmt.Sprintf("%s✔ %s%s", Green, statusMsg, Reset)+ClearLine)
-			statusMsg = ""
-		} else {
-			frame = append(frame, "\r"+Dim+strings.Repeat("━", divLen)+Reset+ClearLine)
-		}
-
-		footer := fmt.Sprintf("%s[▲/▼]%s Move  %s[Enter]%s DL  %s[p]%s Stream  %s[m]%s Mag  %s[t]%s Tier  %s[s]%s Src  %s[/]%s Filter  %s[q]%s Quit",
-			Bold, Reset, Bold, Reset, Bold, Reset, Bold, Reset, Bold, Reset, Bold, Reset, Bold, Reset, Bold, Reset)
-		frame = append(frame, "\r"+footer+ClearLine)
-
-		fmt.Print(MoveTop + strings.Join(frame, "\r\n") + "\r")
-
-		k := readKey(fd)
-		switch strings.ToLower(k) {
-		case "q", "quit", "esc":
-			return
-		case "up", "k":
-			if selectedIdx > 0 {
-				selectedIdx--
-			}
-		case "down", "j":
-			if selectedIdx < totalItems-1 {
-				selectedIdx++
-			}
-		case "right", "l", "page_down":
-			if currentPage < totalPages {
-				selectedIdx = startIdx + itemsPerPage
-				if selectedIdx >= totalItems {
-					selectedIdx = totalItems - 1
-				}
-			}
-		case "left", "h", "page_up":
-			if currentPage > 1 {
-				selectedIdx = startIdx - itemsPerPage
-				if selectedIdx < 0 {
-					selectedIdx = 0
-				}
-			}
-		case "home":
-			selectedIdx = 0
-		case "end":
-			if totalItems > 0 {
-				selectedIdx = totalItems - 1
-			}
-		case "t", "tab":
-			currentTierIdx = (currentTierIdx + 1) % len(tierFilters)
-			selectedIdx = 0
-		case "s":
-			currentSourceIdx = (currentSourceIdx + 1) % len(sourceFilters)
-			selectedIdx = 0
-		case "/":
-			term.Restore(fd, oldState)
-			fmt.Print("\r\n\033[KEnter filter text (Enter to apply, empty to clear): ")
-			reader := bufio.NewReader(os.Stdin)
-			lineInput, _ := reader.ReadString('\n')
-			searchFilter = strings.TrimSpace(lineInput)
-			oldState, _ = term.MakeRaw(fd)
-			fmt.Print("\033[?25l" + ClearScrn)
-			selectedIdx = 0
-		case "m":
-			if totalItems > 0 {
-				item := filtered[selectedIdx]
-				if copyToClipboard(item.Magnet) {
-					shortTitle := item.Title
-					if len(shortTitle) > 30 {
-						shortTitle = shortTitle[:30]
-					}
-					statusMsg = fmt.Sprintf("Magnet copied! (%s...)", shortTitle)
-				} else {
-					shortMag := item.Magnet
-					if len(shortMag) > 40 {
-						shortMag = shortMag[:40]
-					}
-					statusMsg = fmt.Sprintf("Magnet: %s...", shortMag)
-				}
-			}
-		case "p":
-			if totalItems > 0 {
-				item := filtered[selectedIdx]
-				streamDashboard(item)
-				fmt.Print("\033[?1049h\033[?25l" + ClearScrn)
-			}
-		case "enter", "d":
-			if totalItems > 0 {
-				item := filtered[selectedIdx]
-				hasSpace, freeB := checkDiskSpace(destDir, item.RawSize)
-				if !hasSpace {
-					statusMsg = fmt.Sprintf("⚠️ Low disk space! Need %s, only %s free.", item.Size, formatBytes(freeB))
-					continue
-				}
-				downloadDashboard(item, destDir)
-				fmt.Print("\033[?1049h\033[?25l" + ClearScrn)
-			}
-		}
-	}
-}
-
-func performSearch(queryStr, sourceFlag string) []TorrentItem {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
-
-	var wg sync.WaitGroup
-	var rawResults []TorrentItem
-	var mu sync.Mutex
-
-	src := strings.ToLower(sourceFlag)
-	if src == "all" || src == "tpb" || src == "thepiratebay" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			items := searchTPB(ctx, queryStr)
-			mu.Lock()
-			rawResults = append(rawResults, items...)
-			mu.Unlock()
-		}()
-	}
-
-	if src == "all" || src == "yts" || src == "yify" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			items := searchYTS(ctx, queryStr)
-			mu.Lock()
-			rawResults = append(rawResults, items...)
-			mu.Unlock()
-		}()
-	}
-
-	if src == "all" || src == "nyaa" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			items := searchNyaa(ctx, queryStr)
-			mu.Lock()
-			rawResults = append(rawResults, items...)
-			mu.Unlock()
-		}()
-	}
-
-	if src == "all" || src == "tosho" || src == "animetosho" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			items := searchAnimeTosho(ctx, queryStr)
-			mu.Lock()
-			rawResults = append(rawResults, items...)
-			mu.Unlock()
-		}()
-	}
-
-	wg.Wait()
-
-	// Deduplicate items with identical info_hashes across multi-trackers
-	seenHashes := make(map[string]bool)
-	var dedupedResults []TorrentItem
-	for _, it := range rawResults {
-		key := it.Magnet
-		if idx := strings.Index(key, "xt=urn:btih:"); idx != -1 {
-			hashPart := key[idx+12:]
-			if ampersand := strings.Index(hashPart, "&"); ampersand != -1 {
-				hashPart = hashPart[:ampersand]
-			}
-			key = strings.ToLower(hashPart)
-		}
-		if key != "" && seenHashes[key] {
-			continue
-		}
-		if key != "" {
-			seenHashes[key] = true
-		}
-		dedupedResults = append(dedupedResults, it)
-	}
-	return dedupedResults
-}
+// ========== MAIN DISPATCHER ==========
 
 func main() {
 	sourceFlag := flag.String("s", "all", "Tracker source to query (all, tpb, yts, nyaa, tosho)")
 	qualityFlag := flag.String("q", "all", "Filter by quality section (highest, high, medium, low)")
 	listFlag := flag.Bool("l", false, "List search results with sections and exit")
 	magnetFlag := flag.Bool("m", false, "Print magnet link of top result and exit")
-	downloadFlag := flag.Bool("d", false, "Instantly download top result via loading dashboard")
+	downloadFlag := flag.Bool("d", false, "Instantly download top result via aria2c")
 	streamFlag := flag.Bool("p", false, "Stream top result immediately in video player (Rex Player)")
 	flag.BoolVar(streamFlag, "stream", false, "Stream top result immediately in video player (Rex Player)")
 	updateFlag := flag.Bool("u", false, "Check for and install updates from GitHub")
 	versionFlag := flag.Bool("v", false, "Show program version and exit")
 
 	flag.Usage = func() {
-		fmt.Printf("%s⚡ torq %s - Lightweight, keyboard-driven multi-tracker media engine for your terminal%s\n\n", Bold, Version, Reset)
+		fmt.Printf("%s⚡ torq %s - Ultra-Fast Terminal Media & Zero-Disk Streaming Engine%s\n\n", Bold, Version, Reset)
 		fmt.Println("Usage: torq [flags] [query | stream | queue | cancel | pause | resume | limit]")
 		fmt.Println("\nCommands:")
 		fmt.Println("  torq stream <query|magnet>  Stream video directly in Rex Player (Zero-Disk)")
-		fmt.Println("  torq queue                  View active downloads and recent completed media")
+		fmt.Println("  torq queue                  View active downloads and aria2 queue")
 		fmt.Println("  torq limit [speed]          Set or view download speed limit (e.g. 2M, 500K, 0)")
 		fmt.Println("  torq cancel [all | N]       Cancel active background download(s)")
 		fmt.Println("  torq pause  [all | N]       Pause active background download(s)")
 		fmt.Println("  torq resume [all | N]       Resume paused background download(s)")
 		fmt.Println("\nFlags:")
 		flag.PrintDefaults()
-		fmt.Println("\nExamples:")
-		fmt.Println("  torq \"Doraemon\"")
-		fmt.Println("  torq stream \"Interstellar\"")
-		fmt.Println("  torq stream \"magnet:?xt=...\"")
-		fmt.Println("  torq queue")
-		fmt.Println("  torq limit 2M")
-		fmt.Println("  torq limit 0")
-		fmt.Println("  torq cancel")
-		fmt.Println("  torq resume")
-		fmt.Println("  torq -q highest \"Oppenheimer\"")
-		fmt.Println("  torq --update")
 	}
 
 	flag.Parse()
@@ -3024,12 +3065,7 @@ func main() {
 		firstWord = strings.ToLower(args[0])
 	}
 
-	if firstWord == "stream" || firstWord == "play" {
-		target := strings.TrimSpace(strings.Join(args[1:], " "))
-		handleStreamCommand(target, *sourceFlag, *qualityFlag)
-		return
-	}
-
+	// Subcommand: limit
 	if firstWord == "limit" || firstWord == "throttle" || firstWord == "speed" {
 		downArg := ""
 		upArg := ""
@@ -3043,6 +3079,23 @@ func main() {
 		return
 	}
 
+	// Subcommand: pause / resume / cancel
+	if firstWord == "pause" {
+		target := "all"
+		if len(args) > 1 {
+			target = strings.ToLower(args[1])
+		}
+		pauseDownloads(target)
+		return
+	}
+	if firstWord == "resume" || firstWord == "unpause" {
+		target := "all"
+		if len(args) > 1 {
+			target = strings.ToLower(args[1])
+		}
+		resumeDownloads(target)
+		return
+	}
 	if firstWord == "cancel" || firstWord == "stop" {
 		target := "all"
 		if len(args) > 1 {
@@ -3052,160 +3105,142 @@ func main() {
 		return
 	}
 
-	if firstWord == "pause" {
-		target := "all"
-		if len(args) > 1 {
-			target = strings.ToLower(args[1])
+	// Subcommand: queue
+	if firstWord == "queue" || firstWord == "q" {
+		dest := getDownloadsDir()
+		ensureAriaDaemon(dest)
+		m := initialModel("", *sourceFlag, *qualityFlag, TabDownloads)
+		p := tea.NewProgram(m, tea.WithAltScreen())
+		if _, err := p.Run(); err != nil {
+			fmt.Printf("TUI error: %v\n", err)
 		}
-		pauseDownloads(target)
 		return
 	}
 
-	if firstWord == "resume" || firstWord == "unpause" {
-		target := "all"
-		if len(args) > 1 {
-			target = strings.ToLower(args[1])
+	// Subcommand: stream
+	if firstWord == "stream" || firstWord == "play" {
+		target := strings.TrimSpace(strings.Join(args[1:], " "))
+		if target == "" {
+			fmt.Println("Provide a query or magnet link to stream: torq stream \"Interstellar\"")
+			return
 		}
-		resumeDownloads(target)
-		return
-	}
 
-	queryStr := strings.TrimSpace(strings.Join(args, " "))
-
-	if strings.ToLower(queryStr) == "queue" || strings.ToLower(queryStr) == "q" {
-		destDir := getDownloadsDir()
-		queueManager(destDir)
-		return
-	}
-
-	if queryStr == "" {
-		fmt.Printf("%sSearch torrents for (or 'queue'): %s", Bold, Reset)
-		reader := bufio.NewReader(os.Stdin)
-		inputQuery, err := reader.ReadString('\n')
-		if err != nil || strings.TrimSpace(inputQuery) == "" {
-			fmt.Printf("%sNo search query provided.%s\n", Red, Reset)
-			os.Exit(1)
-		}
-		queryStr = strings.TrimSpace(inputQuery)
-	}
-
-	if strings.ToLower(queryStr) == "queue" || strings.ToLower(queryStr) == "q" {
-		destDir := getDownloadsDir()
-		queueManager(destDir)
-		return
-	}
-
-	if !*magnetFlag {
-		fmt.Fprintf(os.Stderr, "%sSearching multi-trackers for '%s'...%s\n", Cyan, queryStr, Reset)
-	}
-
-	rawResults := performSearch(queryStr, *sourceFlag)
-
-	if len(rawResults) == 0 {
-		fmt.Printf("%sNo results found for '%s'.%s\n", Yellow, queryStr, Reset)
-		return
-	}
-
-	qMap := map[string]string{
-		"highest": "Highest Quality (4K / UHD / Remux)",
-		"high":    "High Quality (1080p / FHD / BD)",
-		"medium":  "Medium Quality (720p / HD)",
-		"low":     "Low Quality (480p / SD / CAM)",
-	}
-
-	targetQuality := strings.ToLower(*qualityFlag)
-	if targetQuality != "all" {
-		targetTier, ok := qMap[targetQuality]
-		if ok {
-			var filtered []TorrentItem
-			for _, r := range rawResults {
-				if r.Tier == targetTier {
-					filtered = append(filtered, r)
-				}
+		var item TorrentItem
+		if strings.HasPrefix(target, "magnet:?") {
+			item = TorrentItem{
+				Title:  "Direct Magnet Stream",
+				Magnet: target,
+				Source: "Magnet",
 			}
-			rawResults = filtered
-			if len(rawResults) == 0 {
-				fmt.Printf("%sNo results found in %s section for '%s'.%s\n", Yellow, targetTier, queryStr, Reset)
+		} else {
+			fmt.Fprintf(os.Stderr, "%sSearching multi-trackers to stream '%s'...%s\n", Cyan, target, Reset)
+			raw := performSearch(target, *sourceFlag)
+			if len(raw) == 0 {
+				fmt.Printf("No streamable releases found for '%s'.\n", target)
 				return
 			}
+			sort.Slice(raw, func(i, j int) bool { return raw[i].Seeders > raw[j].Seeders })
+			item = raw[0]
 		}
-	}
 
-	var sortedResults []TorrentItem
-	tierMap := make(map[string][]TorrentItem)
-	for _, it := range rawResults {
-		tierMap[it.Tier] = append(tierMap[it.Tier], it)
-	}
+		m := initialModel("", *sourceFlag, *qualityFlag, TabStream)
+		m.streamState = StreamStateConnecting
+		m.streamItem = item
+		m.streamStatusMsg = "Initializing rqbit & discovering tracker swarm..."
 
-	for _, tier := range qualityOrder {
-		items := tierMap[tier]
-		sort.Slice(items, func(i, j int) bool {
-			return items[i].Seeders > items[j].Seeders
-		})
-		sortedResults = append(sortedResults, items...)
-		delete(tierMap, tier)
-	}
+		p := tea.NewProgram(m, tea.WithAltScreen())
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			p.Send(startStreamCmd(item)())
+		}()
 
-	for _, items := range tierMap {
-		sort.Slice(items, func(i, j int) bool {
-			return items[i].Seeders > items[j].Seeders
-		})
-		sortedResults = append(sortedResults, items...)
-	}
-
-	if *magnetFlag {
-		fmt.Println(sortedResults[0].Magnet)
-		return
-	}
-
-	if *downloadFlag {
-		dest := getDownloadsDir()
-		downloadDashboard(sortedResults[0], dest)
-		return
-	}
-
-	if *streamFlag {
-		sort.SliceStable(sortedResults, func(i, j int) bool {
-			return sortedResults[i].Seeders > sortedResults[j].Seeders
-		})
-		streamDashboard(sortedResults[0])
-		return
-	}
-
-	if *listFlag || !term.IsTerminal(int(os.Stdin.Fd())) {
-		currentSection := ""
-		limit := len(sortedResults)
-		if limit > 30 {
-			limit = 30
+		if _, err := p.Run(); err != nil {
+			fmt.Printf("TUI error: %v\n", err)
 		}
-		for idx := 0; idx < limit; idx++ {
-			it := sortedResults[idx]
-			if it.Tier != currentSection {
-				currentSection = it.Tier
-				color := qualityColors[it.Tier]
-				fmt.Printf("\n%s━━━ %s ━━━%s\n", color, it.Tier, Reset)
-			}
-			sColor := Red
-			if it.Seeders > 5 {
-				sColor = Green
-			} else if it.Seeders > 0 {
-				sColor = Yellow
-			}
-			srcDisp := it.Source
-			switch srcDisp {
-			case "ThePirateBay":
-				srcDisp = "TPB"
-			case "AnimeTosho":
-				srcDisp = "Tosho"
-			}
-			srcTag := fmt.Sprintf("%s[%s]%s", Magenta, srcDisp, Reset)
-			fmt.Printf(" [%2d] %s %s%s%s\n", idx+1, srcTag, Bold, it.Title, Reset)
-			fmt.Printf("      Size: %s%s%s | Seeders: %s%d%s | Leechers: %s%d%s\n",
-				Yellow, it.Size, Reset, sColor, it.Seeders, Reset, Dim, it.Leechers, Reset)
-		}
-		fmt.Println()
 		return
 	}
 
-	runTUI(sortedResults, queryStr)
+	// Standalone flags: list, magnet, download, stream top
+	if *listFlag || *magnetFlag || *downloadFlag || *streamFlag {
+		queryStr := strings.Join(args, " ")
+		if queryStr == "" {
+			fmt.Println("Provide a search query: torq -d \"Interstellar\"")
+			return
+		}
+		raw := performSearch(queryStr, *sourceFlag)
+		if len(raw) == 0 {
+			fmt.Printf("No results found for '%s'.\n", queryStr)
+			return
+		}
+		sort.Slice(raw, func(i, j int) bool { return raw[i].Seeders > raw[j].Seeders })
+
+		if *magnetFlag {
+			fmt.Println(raw[0].Magnet)
+			return
+		}
+		if *downloadFlag {
+			dest := getDownloadsDir()
+			ensureAriaDaemon(dest)
+			_, err := addMagnet(raw[0].Magnet, dest)
+			if err != nil {
+				fmt.Printf("Download error: %v\n", err)
+				return
+			}
+			sendNotification("Torq Download Queued", raw[0].Title)
+			fmt.Printf("Queued: %s (%s)\n", raw[0].Title, raw[0].Size)
+			return
+		}
+		if *streamFlag {
+			m := initialModel("", *sourceFlag, *qualityFlag, TabStream)
+			m.streamState = StreamStateConnecting
+			m.streamItem = raw[0]
+			m.streamStatusMsg = "Initializing rqbit & discovering tracker swarm..."
+			p := tea.NewProgram(m, tea.WithAltScreen())
+			go func() {
+				time.Sleep(100 * time.Millisecond)
+				p.Send(startStreamCmd(raw[0])())
+			}()
+			if _, err := p.Run(); err != nil {
+				fmt.Printf("TUI error: %v\n", err)
+			}
+			return
+		}
+
+		// List mode
+		for i, it := range raw {
+			if i >= 30 {
+				break
+			}
+			fmt.Printf("[%2d] [%s] %s (%s) ▲%d\n", i+1, it.Source, it.Title, it.Size, it.Seeders)
+		}
+		return
+	}
+
+	query := strings.Join(args, " ")
+
+	// Fallback if not TTY
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		if query == "" {
+			fmt.Print("Search torrents for: ")
+			reader := bufio.NewReader(os.Stdin)
+			q, _ := reader.ReadString('\n')
+			query = strings.TrimSpace(q)
+		}
+		raw := performSearch(query, *sourceFlag)
+		for i, it := range raw {
+			if i >= 30 {
+				break
+			}
+			fmt.Printf("[%2d] %s | %s | %s\n", i+1, it.Title, it.Size, it.Source)
+		}
+		return
+	}
+
+	// Interactive Bubble Tea TUI
+	m := initialModel(query, *sourceFlag, *qualityFlag, TabSearch)
+	p := tea.NewProgram(m, tea.WithAltScreen())
+	if _, err := p.Run(); err != nil {
+		fmt.Printf("TUI error: %v\n", err)
+		os.Exit(1)
+	}
 }
